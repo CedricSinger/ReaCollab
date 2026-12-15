@@ -1,11 +1,10 @@
 # syntax=docker/dockerfile:1
 
-ARG GO_VERSION=1.24
+ARG GO_VERSION=1.26
 
 FROM golang:${GO_VERSION}-alpine AS build
 WORKDIR /src
-COPY go.mod ./
-# COPY go.sum ./   # enable once the module has dependencies
+COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 ARG VERSION=dev

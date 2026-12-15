@@ -78,7 +78,7 @@ The **server is authoritative** for: lock ownership, operation order (sequence n
 | Compression | zstd (chunks, optional in v1) |
 | Zip (plugin packages) | miniz |
 | Build | CMake + CMakePresets |
-| CI | GitHub Actions matrix: win-x64, macos-universal, linux-x64 |
+| CI | GitHub Actions matrix: win-x64, macos-universal, linux-x64 (for now Windows only; Linux and macOS are re-enabled once their builds work, at the latest for M8) |
 | Distribution | ReaPack repository (type `extension`) + GitHub Releases |
 
 ### Server
@@ -110,6 +110,12 @@ Every synced object has a stable ID and a **state** (normalized text) whose SHA-
 | `project` | fixed `project` | selected project settings (sample rate, timebase, etc.) | Global, rarely changed |
 | `media` | SHA-256 | file content | Not locked; immutable blobs |
 
+State formats of the global objects *(M3)* (text, one record per line, numbers as `%.12g`):
+- `tracklist`: `TRACKLIST 1`, then `T <guid> <folder depth>` per track (`I_FOLDERDEPTH`).
+- `tempo`: `TEMPO 1`, `BPM <project tempo>`, then `M <time> <bpm> <num> <denom> <linear>` per tempo/time signature marker. The project's base time signature (without markers) has no setter in the API and is not synced.
+- `markers`: `MARKERS 1`, then `M|R <number> <pos> <end> <color> <name>` per marker/region.
+- `master`: the master track chunk, normalized like a track.
+
 ### 5.2 Chunk normalization (critical)
 Raw chunks contain machine-specific and UI-only data. `ChunkNormalizer` must, on **send**:
 - Strip/neutralize UI-only fields that would cause noise diffs (selection state, etc.). Build the list empirically by diffing chunks before/after pure UI actions.
@@ -119,6 +125,13 @@ Raw chunks contain machine-specific and UI-only data. `ChunkNormalizer` must, on
 And on **apply**: reverse those rewrites for the local machine.
 
 Write unit tests with real sample chunks (store under `extension/tests/fixtures/`).
+
+*(M3)* Fields found by diffing chunks before/after UI actions in REAPER 7.39 (fixtures in `extension/tests/fixtures/`):
+- Removed, local value kept on apply (track level): `SEL`, `TRACKHEIGHT` (height, also changes with envelope selection), `BUSCOMP` (folder collapsed), `ISBUS` (folder structure lives in `tracklist`), and the machine-specific `REC` (arm, input), `HWOUT`, `MIDIOUT`. For the master also `TRACKID` (differs per project).
+- Removed, not restored: `WNDRECT`, `SHOW`, `LASTSEL`, `DOCKED`, `FLOAT`, `FLOATPOS` in FX chains; `SEL` in items; `LANEHEIGHT` in envelopes; the selection flag of envelope points (`PT`, 6th field) is cleared and trailing default fields dropped.
+- Known noise: some plugins change their own state when their window opens (ReaEQ does). It syncs as a normal edit of the track.
+- `GetTrackStateChunk`→`SetTrackStateChunk`→`GetTrackStateChunk` does not always return the same text (plugins re-serialize their state). The client therefore keeps, per object, the hash of the local state read back after applying (`localBase`) and compares against that, not against the server's hash.
+- Media paths are **not** rewritten yet (needs media sync, M5): audio files must exist at the same path on every machine.
 
 ### 5.3 Operations
 An **op** is a state-based change of one object. State-based (full snapshot of the object after the change) keeps ops idempotent and simple.
@@ -135,7 +148,7 @@ An **op** is a state-based change of one object. State-based (full snapshot of t
   "object_id": "{GUID}",
   "before_hash": "sha256 | null",
   "after_hash": "sha256 | null",
-  "after_state_ref": "sha256",
+  "after_state": "normalized state text (optional, inline)",
   "reverts_op_id": "uuid | null",
   "media_refs": ["sha256", "..."],
   "fx_refs": [{"format": "VST3", "id": "...", "name": "..."}]
@@ -143,7 +156,7 @@ An **op** is a state-based change of one object. State-based (full snapshot of t
 ```
 
 - `seq` is assigned by the server only.
-- States are stored as blobs (deduplicated by hash); the op references them.
+- States are stored as blobs (deduplicated by hash); `after_hash` is both the state's hash and its blob key. The state is sent inline (`after_state`) or uploaded first via `PUT /blobs/{hash}`. *(Changed in M1: the separate `after_state_ref` was dropped because states are stored uncompressed, so it always equaled `after_hash`.)*
 - A **transaction** (`tx_id`) groups ops detected in the same detection tick (e.g. moving an item between tracks changes two tracks). Undo works on whole transactions.
 
 ---
@@ -158,6 +171,13 @@ An **op** is a state-based change of one object. State-based (full snapshot of t
 
 Known noise source: some plugins change their state blob without user interaction (e.g. on GUI open). Mitigation: scanning only locked objects + debounce; add an ignore-list later if needed.
 
+*(M3)* Implementation notes (`core/sync_engine`):
+- Step 2 scans **all** tracks, not only locked ones: editing a track without selecting it (e.g. a fader in the mixer) is common. A change on a track nobody holds takes an implicit lock (released after the grace period like a deselected track); a change on a track someone else holds is reverted (step 5). A full scan also runs every 3 s, because not every change bumps the change count (e.g. some API calls without an undo point).
+- Reverting includes what is tied to the denied object: the `tracklist` and tracks created/deleted with it, and both tracks an item moved between (matched by item GUID). Reverting only one side would lose data.
+- States are sent inline in `op.submit` unless they exceed 16 MiB or are not valid UTF-8 (JSON strings must be); those are uploaded with `PUT /blobs` first.
+- Joining: the client sends `sync.since -1`. If the session has content, the snapshot **replaces** the open project (local tracks the session does not have are deleted). If the session is empty, the host's project becomes its content (every local object is sent as `create`), and other clients wait until the host's first transaction arrives, then take it the same way. Until media sync (M5) a joiner should open a new project tab first.
+- Remote states are applied immediately, also during playback (deferral is M4).
+
 ---
 
 ## 7. Locking
@@ -169,6 +189,9 @@ Known noise source: some plugins change their state blob without user interactio
 - The server is the only authority. Lock requests are first-come-first-served.
 - Local edits made between request and grant are held in a pending buffer; on deny they are reverted.
 - Disconnect: heartbeat every 5 s; server releases all locks of a client after 15 s without heartbeat.
+- Implicit locks are requested with `ttl_ms` (2000); the server expires them unless a commit on the object renews them. Multi-object locks (item moves) use `atomic: true`. *(M1)*
+- The selection is read on the main thread from the timer: on every CSurf notification (`OnTrackSelection`, `SetSurfaceSelected`, `SetTrackListChange`) and additionally polled every 250 ms, because not every selection change reaches the CSurf. A track that is selected but locked by someone else gets a notice ("locked by …"); if its lock is freed while it is still selected, the client requests it automatically. Re-selecting a track within the grace period cancels the pending release. *(M2)*
+- ReaCollab does not block editing of foreign-locked tracks; since M3 such edits are reverted right after they are detected (with a notice), see §6. *(M2, M3)*
 
 ### UI feedback
 Lock state is shown in the ReaImGui panel (list of tracks with owner name/color). Do **not** encode locks into track names or colors, since that would change the chunk and get synced.
@@ -265,22 +288,26 @@ If both have the plugin but versions differ, show a warning on the affected trac
 ### Messages (v1)
 | Direction | Type | Purpose |
 |---|---|---|
-| C→S | `hello` | auth (session, password/token, user name, client version) |
+| C→S | `hello` | auth (session, password/token, user name, client version); `create: true` creates the session (host) |
 | S→C | `welcome` | user id, token, current seq, users, locks, plugin manifests |
 | C→S / S→C | `ping` / `pong` | heartbeat |
-| C→S | `lock.request` / `lock.release` | object ids |
-| S→C | `lock.granted` / `lock.denied` | |
+| C→S | `lock.request` / `lock.release` | object refs, optional `ttl_ms`, `atomic` |
+| S→C | `lock.result` | granted and denied (with holder) in one response *(M1: replaces `lock.granted` / `lock.denied`)* |
 | S→all | `lock.changed` | lock table delta |
 | C→S | `op.submit` | transaction (list of ops without seq) |
-| S→C | `op.ack` / `op.reject` | assigned seqs, or reason (`lock`, `stale_before_hash`, `missing_media`) |
+| S→C | `op.ack` / `op.reject` | assigned seqs, or reason (`lock`, `stale_before_hash`, `missing_state`, `missing_media`, `invalid`) |
 | S→all | `op.broadcast` | transaction with seqs |
-| C→S | `sync.since` | last seq → ops or snapshot |
+| C→S | `sync.since` | last seq → `sync.ops` or `sync.snapshot` |
 | C↔S | `presence` | play state, cursor, selection |
+| S→all | `user.joined` / `user.left` | connection state of a user |
+| S→C | `error` | generic error with code |
 | C→S | `plugin.manifest` | own manifest |
 | C→S→C | `plugin.request` / `plugin.offer` / `plugin.decline` | transfer handshake |
 | C→S→C | `freeze.request` | ask owner to freeze |
 
 Validation on the server for `op.submit`: author holds the lock for every object, and `before_hash` equals the server's current hash. Otherwise reject; the client resyncs that object from the server.
+
+Full message schemas: [docs/protocol.md](docs/protocol.md). Media referenced by an op must be uploaded **before** the op is submitted (otherwise `missing_media`); the server does not hold back broadcasts.
 
 ---
 
@@ -319,6 +346,8 @@ reacollab/
 ├─ reapack/index.xml
 └─ .github/workflows/{extension.yml,server.yml,release.yml}
 ```
+
+*(M2/M3)* Actual layout of `extension/src/`: REAPER-independent logic that is unit-tested lives in `core/` (protocol types, `SessionClient`, `SyncEngine`, chunk normalizer, state formats, SHA-256); `net/` holds the IXWebSocket transport and the HTTP blob client; `plugin/` is the REAPER glue (`App`, control surface, `ReaperProject` implementing the engine's `Project` interface, script API); `ui/` the ReaImGui window.
 
 ### Threading model (extension)
 - **Net thread:** owns WebSocket/HTTP; never calls REAPER API.
@@ -380,7 +409,7 @@ ReaPack index, release workflow, Docker image, docs (`hosting-tailscale.md`, `ho
 - Caddy/nginx/Traefik terminates TLS → `wss://collab.example.com/ws`. Provide an example Caddyfile. Raise upload size limits for `/blobs`.
 
 ### Server config (env vars / flags)
-`REACOLLAB_LISTEN`, `REACOLLAB_DATA_DIR`, `REACOLLAB_MAX_BLOB_SIZE`, `REACOLLAB_PLUGIN_TTL`, `REACOLLAB_LOG_LEVEL`.
+`REACOLLAB_LISTEN`, `REACOLLAB_DATA_DIR`, `REACOLLAB_MAX_BLOB_SIZE`, `REACOLLAB_PLUGIN_TTL`, `REACOLLAB_LOG_LEVEL`, `REACOLLAB_CREATE_PASSWORD` (optional; if set, required to create sessions — recommended when the server is reachable via a public reverse proxy).
 
 ---
 

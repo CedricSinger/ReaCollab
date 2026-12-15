@@ -19,6 +19,8 @@ type Config struct {
 	MaxBlobSize int64         // REACOLLAB_MAX_BLOB_SIZE (bytes; accepts KiB/MiB/GiB suffixes)
 	PluginTTL   time.Duration // REACOLLAB_PLUGIN_TTL
 	LogLevel    slog.Level    // REACOLLAB_LOG_LEVEL
+	// CreatePassword, if set, is required to create new sessions (REACOLLAB_CREATE_PASSWORD).
+	CreatePassword string
 }
 
 // Defaults returns the default configuration.
@@ -50,6 +52,8 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	maxBlob := fs.String("max-blob-size", env("REACOLLAB_MAX_BLOB_SIZE", "2GiB"), "maximum blob size, e.g. 512MiB (env REACOLLAB_MAX_BLOB_SIZE)")
 	pluginTTL := fs.String("plugin-ttl", env("REACOLLAB_PLUGIN_TTL", cfg.PluginTTL.String()), "lifetime of plugin packages on the server (env REACOLLAB_PLUGIN_TTL)")
 	logLevel := fs.String("log-level", env("REACOLLAB_LOG_LEVEL", "info"), "debug|info|warn|error (env REACOLLAB_LOG_LEVEL)")
+	// Deliberately env-only: secrets on the command line are visible in process lists.
+	cfg.CreatePassword = getenv("REACOLLAB_CREATE_PASSWORD")
 
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err

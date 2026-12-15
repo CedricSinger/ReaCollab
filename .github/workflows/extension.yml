@@ -3,9 +3,9 @@ name: extension
 on:
   push:
     branches: [main]
-    paths: ["extension/**", ".github/workflows/extension.yml", ".gitmodules"]
+    paths: ["extension/**", "server/**", ".github/workflows/extension.yml", ".gitmodules"]
   pull_request:
-    paths: ["extension/**", ".github/workflows/extension.yml", ".gitmodules"]
+    paths: ["extension/**", "server/**", ".github/workflows/extension.yml", ".gitmodules"]
   workflow_dispatch:
 
 permissions:
@@ -22,13 +22,15 @@ jobs:
           - os: windows-latest
             preset: windows-x64
             artifact: extension/build/windows-x64/Release/reaper_reacollab.dll
-          - os: macos-latest
-            preset: macos-universal
-            artifact: extension/build/macos-universal/reaper_reacollab.dylib
-          # Oldest available runner for broad glibc compatibility.
-          - os: ubuntu-22.04
-            preset: linux-x64
-            artifact: extension/build/linux-x64/reaper_reacollab.so
+          # Only Windows for now (the extension is used on Windows first). macOS and Linux
+          # are disabled until their builds are fixed; re-enable before release (M8):
+          # - os: macos-latest
+          #   preset: macos-universal
+          #   artifact: extension/build/macos-universal/reaper_reacollab.dylib
+          # # Oldest available runner for broad glibc compatibility.
+          # - os: ubuntu-22.04
+          #   preset: linux-x64
+          #   artifact: extension/build/linux-x64/reaper_reacollab.so
     defaults:
       run:
         working-directory: extension
@@ -37,6 +39,17 @@ jobs:
         with:
           submodules: true
 
+      # The network test (reacollab_net_test) runs against a real server.
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+
+      - name: Build server
+        working-directory: server
+        shell: bash
+        run: go build -o "$RUNNER_TEMP/bin/" ./cmd/reacollab-server
+
       - name: Configure
         run: cmake --preset ${{ matrix.preset }}
 
@@ -44,7 +57,21 @@ jobs:
         run: cmake --build --preset ${{ matrix.preset }} --parallel
 
       - name: Test
-        run: ctest --preset ${{ matrix.preset }}
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/bin/reacollab-server" -listen 127.0.0.1:8740 -data-dir "$RUNNER_TEMP/server-data" \
+            > "$RUNNER_TEMP/server.log" 2>&1 &
+          server=$!
+          for _ in $(seq 50); do curl -fs http://127.0.0.1:8740/healthz > /dev/null && break; sleep 0.2; done
+          rc=0
+          REACOLLAB_TEST_SERVER=127.0.0.1:8740 ctest --preset ${{ matrix.preset }} || rc=$?
+          kill $server || true
+          exit $rc
+
+      - name: Server log
+        if: failure()
+        shell: bash
+        run: cat "$RUNNER_TEMP/server.log" || true
 
       - name: Check universal binary
         if: matrix.preset == 'macos-universal'

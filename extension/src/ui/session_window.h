@@ -1,0 +1,42 @@
+#pragma once
+
+#include <array>
+#include <string>
+
+class ImGui_Context;
+
+namespace reacollab::plugin {
+class App;
+}
+
+namespace reacollab::ui {
+
+// The ReaCollab window (ReaImGui): connect form, users, tracks with lock owners.
+class SessionWindow {
+ public:
+  explicit SessionWindow(plugin::App& app);
+
+  void Toggle();
+  void Frame();  // call once per timer tick
+  bool Visible() const { return open_; }
+
+ private:
+  bool EnsureImGui();
+  void Draw();
+  void DrawConnectForm();
+  void DrawSession();
+
+  plugin::App& app_;
+  bool open_ = false;
+  bool imguiLoaded_ = false;
+  ImGui_Context* ctx_ = nullptr;
+
+  std::array<char, 256> server_{};
+  std::array<char, 128> session_{};
+  std::array<char, 128> userName_{};
+  std::array<char, 128> password_{};
+  bool create_ = false;
+  std::string formError_;
+};
+
+}  // namespace reacollab::ui

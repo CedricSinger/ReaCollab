@@ -2,7 +2,7 @@
 
 Real-time collaboration for [REAPER](https://www.reaper.fm/): several people work remotely on the same REAPER project, and changes sync live.
 
-> **Status:** early development (milestone M0: scaffold). Nothing usable yet. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and roadmap.
+> **Status:** early development. Project changes sync live between participants (M3): tracks, items, FX, envelopes, sends, the track list, tempo map and markers. Audio files are not transferred yet (M5), and incoming changes are applied even during playback (M4). Good for testing, not for real sessions yet. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and roadmap.
 
 ## Components
 
@@ -25,9 +25,37 @@ ctest --preset windows-x64
 
 Copy the built `reaper_reacollab.*` into REAPER's `UserPlugins` folder (*Options → Show REAPER resource path*), then restart REAPER. The action list now contains **ReaCollab: Show window**.
 
+The window needs [ReaImGui](https://github.com/cfillion/reaimgui) (install it via ReaPack: *Extensions → ReaPack → Browse packages → ReaImGui*). The build downloads ReaImGui's C++ header once at configure time; to build offline, pass `-DREACOLLAB_REAIMGUI_HEADER=/path/to/reaper_imgui_functions.h`.
+
+The network test (`reacollab_net_test`) is skipped unless a server is running and `REACOLLAB_TEST_SERVER` points to it, e.g. `REACOLLAB_TEST_SERVER=127.0.0.1:8740 ctest --preset windows-x64`.
+
+## Using it
+
+1. Start a server (see below) somewhere everyone can reach.
+2. **Host:** open the project to share, run **ReaCollab: Show window**, enter the server address (`host`, `host:port` or a `ws://` / `wss://` URL; the default port is 8740), a session name, your name and a password, tick **Create session (I am the host)** and connect. Your project becomes the session's content.
+3. **Everyone else:** open a **new, empty project tab**, then connect with the same session name and password (without ticking "Create session"). Joining replaces the tracks, tempo map and markers of the open project with the session's.
+4. Selecting a track locks it for you; the others see it as "being edited by" you. Deselected tracks are released after 2 seconds. Editing a track nobody holds (e.g. a fader in the mixer) locks it briefly as well. If you change a track someone else is editing, your change is undone and you get a notice.
+
+Server, session and name are remembered; the password is not.
+
+Current limitations:
+- Audio files are not transferred yet: audio items only play where the file exists at the same path (MIDI items, FX, envelopes etc. are fine).
+- Incoming changes are applied immediately, also while you are playing or recording.
+- The project's base time signature (Project Settings) is not synced; tempo/time signature markers are.
+
+### Script API
+
+The extension registers ReaScript functions (Lua, EEL, Python):
+
+| Function | Returns |
+|---|---|
+| `ReaCollab_Connect(server, session, userName, password, create)` | `""` on success, otherwise an error message |
+| `ReaCollab_Disconnect()` | nothing |
+| `ReaCollab_GetStatus()` | `connected` (bool), status JSON (state, session, seq, users, locks, notices, `sync`: phase, status, pending changes) |
+
 ### Server
 
-Requirements: Go 1.24+.
+Requirements: Go 1.26+.
 
 ```sh
 cd server
@@ -52,6 +80,9 @@ Configuration (flags override environment variables):
 | `REACOLLAB_MAX_BLOB_SIZE` | `-max-blob-size` | `2GiB` |
 | `REACOLLAB_PLUGIN_TTL` | `-plugin-ttl` | `24h` |
 | `REACOLLAB_LOG_LEVEL` | `-log-level` | `info` |
+| `REACOLLAB_CREATE_PASSWORD` | (env only) | unset: anyone who reaches the server may create sessions |
+
+The server stores everything in the data directory: `reacollab.db` (SQLite: sessions, users, operation log, current state) and `blobs/` (track states, media). The WebSocket protocol is documented in [docs/protocol.md](docs/protocol.md).
 
 ## License
 

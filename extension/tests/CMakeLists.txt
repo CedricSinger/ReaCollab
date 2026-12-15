@@ -1,13 +1,29 @@
 # Unit tests for reacollab_core (no REAPER required).
-# Kept dependency-free for now; switch to a test framework once tests grow (M3).
 
 add_executable(reacollab_tests
   test_main.cpp
   test_version.cpp
+  test_session_client.cpp
+  test_chunk.cpp
+  test_sync_engine.cpp
 )
 target_link_libraries(reacollab_tests PRIVATE reacollab_core)
-
+target_compile_definitions(reacollab_tests PRIVATE
+  REACOLLAB_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+if(MSVC)
+  target_compile_options(reacollab_tests PRIVATE /utf-8)
+endif()
 add_test(NAME reacollab_tests COMMAND reacollab_tests)
+
+# Talks to a real server. Skipped (exit code 77) unless REACOLLAB_TEST_SERVER is
+# set, e.g. REACOLLAB_TEST_SERVER=127.0.0.1:8740.
+add_executable(reacollab_net_test net_test.cpp)
+target_link_libraries(reacollab_net_test PRIVATE reacollab_net)
+if(MSVC)
+  target_compile_options(reacollab_net_test PRIVATE /utf-8)
+endif()
+add_test(NAME reacollab_net_test COMMAND reacollab_net_test)
+set_tests_properties(reacollab_net_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
 # Loads the built extension through a fake REAPER host.
 add_executable(reacollab_host_test host_test.cpp)

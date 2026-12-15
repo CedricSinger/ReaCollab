@@ -20,24 +20,82 @@ option(REACOLLAB_BUILD_TESTS "Build unit tests" ON)
 set(VENDOR_DIR ${CMAKE_CURRENT_SOURCE_DIR}/vendor)
 set(REAPER_SDK_DIR ${VENDOR_DIR}/reaper-sdk/sdk)
 set(WDL_DIR ${VENDOR_DIR}/WDL/WDL)
+set(GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
 
-if(NOT EXISTS ${REAPER_SDK_DIR}/reaper_plugin.h OR NOT EXISTS ${WDL_DIR}/swell/swell.h)
-  message(FATAL_ERROR
-    "Vendored dependencies are missing. Run: git submodule update --init")
+foreach(dep reaper-sdk/sdk/reaper_plugin.h WDL/WDL/swell/swell.h
+            IXWebSocket/CMakeLists.txt json/single_include/nlohmann/json.hpp)
+  if(NOT EXISTS ${VENDOR_DIR}/${dep})
+    message(FATAL_ERROR "Vendored dependency ${dep} is missing. Run: git submodule update --init")
+  endif()
+endforeach()
+
+configure_file(src/build_info.h.in ${GENERATED_DIR}/build_info.h @ONLY)
+
+# ---------------------------------------------------------------------------
+# ReaImGui C++ API header (UI). ReaImGui itself is installed by the user via
+# ReaPack; we only need its generated header, pinned to a release and hash.
+# Offline builds: pass -DREACOLLAB_REAIMGUI_HEADER=/path/to/reaper_imgui_functions.h
+# ---------------------------------------------------------------------------
+set(REAIMGUI_VERSION 0.10.0.5)
+set(REAIMGUI_HEADER_SHA256 fa4a8fd0a3fe9ee52206f3eaec2418b7f6c46960ad0ac6af309c6e03a6de8d38)
+set(REACOLLAB_REAIMGUI_HEADER "" CACHE FILEPATH "Local copy of reaper_imgui_functions.h")
+set(REAIMGUI_INCLUDE_DIR ${GENERATED_DIR}/reaimgui)
+set(REAIMGUI_HEADER ${REAIMGUI_INCLUDE_DIR}/reaper_imgui_functions.h)
+if(REACOLLAB_REAIMGUI_HEADER)
+  configure_file(${REACOLLAB_REAIMGUI_HEADER} ${REAIMGUI_HEADER} COPYONLY)
+else()
+  file(DOWNLOAD
+    https://github.com/cfillion/reaimgui/releases/download/v${REAIMGUI_VERSION}/reaper_imgui_functions.h
+    ${REAIMGUI_HEADER}
+    EXPECTED_HASH SHA256=${REAIMGUI_HEADER_SHA256}
+    TLS_VERIFY ON
+    STATUS reaimgui_status)
+  list(GET reaimgui_status 0 reaimgui_code)
+  if(NOT reaimgui_code EQUAL 0)
+    message(FATAL_ERROR "Downloading the ReaImGui header failed: ${reaimgui_status}")
+  endif()
 endif()
 
-configure_file(src/build_info.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/build_info.h @ONLY)
+# ---------------------------------------------------------------------------
+# Third-party libraries
+# ---------------------------------------------------------------------------
+# IXWebSocket: plain ws:// for now (Tailscale encrypts); TLS for wss:// comes later.
+set(USE_TLS OFF CACHE BOOL "" FORCE)
+set(USE_ZLIB OFF CACHE BOOL "" FORCE)
+set(IXWEBSOCKET_INSTALL OFF CACHE BOOL "" FORCE)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+add_subdirectory(${VENDOR_DIR}/IXWebSocket ${CMAKE_CURRENT_BINARY_DIR}/ixwebsocket EXCLUDE_FROM_ALL)
+
+add_library(nlohmann_json INTERFACE)
+target_include_directories(nlohmann_json SYSTEM INTERFACE ${VENDOR_DIR}/json/single_include)
 
 # ---------------------------------------------------------------------------
 # Core library: logic without any REAPER API dependency (unit-testable).
 # ---------------------------------------------------------------------------
 add_library(reacollab_core STATIC
   src/core/version.cpp
+  src/core/protocol.cpp
+  src/core/session_client.cpp
+  src/core/url.cpp
+  src/core/sha256.cpp
+  src/core/chunk.cpp
+  src/core/project_state.cpp
+  src/core/sync_engine.cpp
 )
 target_include_directories(reacollab_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src
-  ${CMAKE_CURRENT_BINARY_DIR}/generated
+  ${GENERATED_DIR}
 )
+target_link_libraries(reacollab_core PUBLIC nlohmann_json)
+
+# ---------------------------------------------------------------------------
+# Network library: WebSocket transport (runs its own thread, no REAPER API).
+# ---------------------------------------------------------------------------
+add_library(reacollab_net STATIC
+  src/net/ws_transport.cpp
+  src/net/blob_client.cpp
+)
+target_link_libraries(reacollab_net PUBLIC reacollab_core PRIVATE ixwebsocket)
 
 # ---------------------------------------------------------------------------
 # REAPER extension
@@ -45,8 +103,16 @@ target_include_directories(reacollab_core PUBLIC
 add_library(reaper_reacollab SHARED
   src/main.cpp
   src/reaper_api.cpp
+  src/plugin/app.cpp
+  src/plugin/control_surface.cpp
+  src/plugin/project.cpp
+  src/plugin/reaper_project.cpp
+  src/plugin/script_api.cpp
+  src/ui/imgui_api.cpp
+  src/ui/session_window.cpp
 )
-target_link_libraries(reaper_reacollab PRIVATE reacollab_core)
+target_link_libraries(reaper_reacollab PRIVATE reacollab_net)
+target_include_directories(reaper_reacollab PRIVATE ${REAIMGUI_INCLUDE_DIR})
 
 # reaper_plugin.h includes "../WDL/swell/swell.h" on non-Windows platforms;
 # adding WDL_DIR makes that relative include resolve to vendor/WDL/WDL/swell.
@@ -79,9 +145,11 @@ endif()
 
 if(MSVC)
   target_compile_options(reacollab_core PRIVATE /W4 /permissive- /utf-8)
-  target_compile_options(reaper_reacollab PRIVATE /W3 /permissive- /utf-8)
+  target_compile_options(reacollab_net PRIVATE /W4 /permissive- /utf-8)
+  target_compile_options(reaper_reacollab PRIVATE /W3 /permissive- /utf-8 /bigobj)
 else()
   target_compile_options(reacollab_core PRIVATE -Wall -Wextra)
+  target_compile_options(reacollab_net PRIVATE -Wall -Wextra)
 endif()
 
 install(TARGETS reaper_reacollab

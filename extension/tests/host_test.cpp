@@ -60,12 +60,101 @@ int FakeShowMessageBox(const char* msg, const char*, int) {
   return 1;
 }
 
+// Stubs with the exact signatures from reaper_plugin_functions.h (empty project).
+int FakeCountTracks(ReaProject*) { return 0; }
+int FakeCountSelectedTracks(ReaProject*) { return 0; }
+MediaTrack* FakeGetTrack(ReaProject*, int) { return nullptr; }
+MediaTrack* FakeGetSelectedTrack(ReaProject*, int) { return nullptr; }
+GUID* FakeGetTrackGUID(MediaTrack*) { return nullptr; }
+bool FakeGetTrackName(MediaTrack*, char* buf, int sz) { if (sz > 0) buf[0] = 0; return false; }
+void FakeGuidToString(const GUID*, char* dest) { dest[0] = 0; }
+int FakeGetPlayState() { return 0; }
+double FakeGetCursorPosition() { return 0; }
+std::map<std::string, std::string> g_extState;
+const char* FakeGetExtState(const char* section, const char* key) {
+  static std::string v;
+  v = g_extState[std::string(section) + "/" + key];
+  return v.c_str();
+}
+void FakeSetExtState(const char* section, const char* key, const char* value, bool) {
+  g_extState[std::string(section) + "/" + key] = value;
+}
+bool FakeReallocCmdPtr(char**, int*, int) { return false; }
+// Sync (M3): an empty project.
+int FakeAddProjectMarker2(ReaProject*, bool, double, double, const char*, int, int) { return -1; }
+int FakeCountProjectMarkers(ReaProject*, int* m, int* r) { if (m) *m = 0; if (r) *r = 0; return 0; }
+int FakeCountTempoTimeSigMarkers(ReaProject*) { return 0; }
+bool FakeDeleteProjectMarkerByIndex(ReaProject*, int) { return false; }
+bool FakeDeleteTempoTimeSigMarker(ReaProject*, int) { return false; }
+void FakeDeleteTrack(MediaTrack*) {}
+int FakeEnumProjectMarkers3(ReaProject*, int, bool*, double*, double*, const char**, int*, int*) { return 0; }
+MediaTrack* FakeGetMasterTrack(ReaProject*) { return nullptr; }
+double FakeGetMediaTrackInfo_Value(MediaTrack*, const char*) { return 0; }
+int FakeGetProjectStateChangeCount(ReaProject*) { return 0; }
+void FakeGetProjectTimeSignature2(ReaProject*, double* bpm, double* bpi) { *bpm = 120; *bpi = 4; }
+bool FakeGetSetMediaTrackInfo_String(MediaTrack*, const char*, char*, bool) { return false; }
+bool FakeGetTempoTimeSigMarker(ReaProject*, int, double*, int*, double*, double*, int*, int*, bool*) { return false; }
+bool FakeGetTrackStateChunk(MediaTrack*, char*, int, bool) { return false; }
+void FakeInsertTrackAtIndex(int, bool) {}
+bool FakeIsTrackSelected(MediaTrack*) { return false; }
+void FakePreventUIRefresh(int) {}
+bool FakeReorderSelectedTracks(int, int) { return false; }
+void FakeSetCurrentBPM(ReaProject*, double, bool) {}
+bool FakeSetMediaTrackInfo_Value(MediaTrack*, const char*, double) { return false; }
+bool FakeSetTempoTimeSigMarker(ReaProject*, int, double, int, double, double, int, int, bool) { return false; }
+void FakeSetTrackSelected(MediaTrack*, bool) {}
+bool FakeSetTrackStateChunk(MediaTrack*, const char*, bool) { return false; }
+void FakeTrackList_AdjustWindows(bool) {}
+void FakeUpdateArrange() {}
+void FakeUpdateTimeline() {}
+
 void* FakeGetFunc(const char* name) {
-  if (!std::strcmp(name, "plugin_register")) return reinterpret_cast<void*>(&FakeRegister);
-  if (!std::strcmp(name, "GetAppVersion")) return reinterpret_cast<void*>(&FakeGetAppVersion);
-  if (!std::strcmp(name, "ShowConsoleMsg")) return reinterpret_cast<void*>(&FakeShowConsoleMsg);
-  if (!std::strcmp(name, "ShowMessageBox")) return reinterpret_cast<void*>(&FakeShowMessageBox);
-  return nullptr;
+  static const std::map<std::string, void*> funcs = {
+      {"plugin_register", reinterpret_cast<void*>(&FakeRegister)},
+      {"GetAppVersion", reinterpret_cast<void*>(&FakeGetAppVersion)},
+      {"ShowConsoleMsg", reinterpret_cast<void*>(&FakeShowConsoleMsg)},
+      {"ShowMessageBox", reinterpret_cast<void*>(&FakeShowMessageBox)},
+      {"CountTracks", reinterpret_cast<void*>(&FakeCountTracks)},
+      {"CountSelectedTracks", reinterpret_cast<void*>(&FakeCountSelectedTracks)},
+      {"GetTrack", reinterpret_cast<void*>(&FakeGetTrack)},
+      {"GetSelectedTrack", reinterpret_cast<void*>(&FakeGetSelectedTrack)},
+      {"GetTrackGUID", reinterpret_cast<void*>(&FakeGetTrackGUID)},
+      {"GetTrackName", reinterpret_cast<void*>(&FakeGetTrackName)},
+      {"guidToString", reinterpret_cast<void*>(&FakeGuidToString)},
+      {"GetPlayState", reinterpret_cast<void*>(&FakeGetPlayState)},
+      {"GetCursorPosition", reinterpret_cast<void*>(&FakeGetCursorPosition)},
+      {"GetExtState", reinterpret_cast<void*>(&FakeGetExtState)},
+      {"SetExtState", reinterpret_cast<void*>(&FakeSetExtState)},
+      {"realloc_cmd_ptr", reinterpret_cast<void*>(&FakeReallocCmdPtr)},
+      {"AddProjectMarker2", reinterpret_cast<void*>(&FakeAddProjectMarker2)},
+      {"CountProjectMarkers", reinterpret_cast<void*>(&FakeCountProjectMarkers)},
+      {"CountTempoTimeSigMarkers", reinterpret_cast<void*>(&FakeCountTempoTimeSigMarkers)},
+      {"DeleteProjectMarkerByIndex", reinterpret_cast<void*>(&FakeDeleteProjectMarkerByIndex)},
+      {"DeleteTempoTimeSigMarker", reinterpret_cast<void*>(&FakeDeleteTempoTimeSigMarker)},
+      {"DeleteTrack", reinterpret_cast<void*>(&FakeDeleteTrack)},
+      {"EnumProjectMarkers3", reinterpret_cast<void*>(&FakeEnumProjectMarkers3)},
+      {"GetMasterTrack", reinterpret_cast<void*>(&FakeGetMasterTrack)},
+      {"GetMediaTrackInfo_Value", reinterpret_cast<void*>(&FakeGetMediaTrackInfo_Value)},
+      {"GetProjectStateChangeCount", reinterpret_cast<void*>(&FakeGetProjectStateChangeCount)},
+      {"GetProjectTimeSignature2", reinterpret_cast<void*>(&FakeGetProjectTimeSignature2)},
+      {"GetSetMediaTrackInfo_String", reinterpret_cast<void*>(&FakeGetSetMediaTrackInfo_String)},
+      {"GetTempoTimeSigMarker", reinterpret_cast<void*>(&FakeGetTempoTimeSigMarker)},
+      {"GetTrackStateChunk", reinterpret_cast<void*>(&FakeGetTrackStateChunk)},
+      {"InsertTrackAtIndex", reinterpret_cast<void*>(&FakeInsertTrackAtIndex)},
+      {"IsTrackSelected", reinterpret_cast<void*>(&FakeIsTrackSelected)},
+      {"PreventUIRefresh", reinterpret_cast<void*>(&FakePreventUIRefresh)},
+      {"ReorderSelectedTracks", reinterpret_cast<void*>(&FakeReorderSelectedTracks)},
+      {"SetCurrentBPM", reinterpret_cast<void*>(&FakeSetCurrentBPM)},
+      {"SetMediaTrackInfo_Value", reinterpret_cast<void*>(&FakeSetMediaTrackInfo_Value)},
+      {"SetTempoTimeSigMarker", reinterpret_cast<void*>(&FakeSetTempoTimeSigMarker)},
+      {"SetTrackSelected", reinterpret_cast<void*>(&FakeSetTrackSelected)},
+      {"SetTrackStateChunk", reinterpret_cast<void*>(&FakeSetTrackStateChunk)},
+      {"TrackList_AdjustWindows", reinterpret_cast<void*>(&FakeTrackList_AdjustWindows)},
+      {"UpdateArrange", reinterpret_cast<void*>(&FakeUpdateArrange)},
+      {"UpdateTimeline", reinterpret_cast<void*>(&FakeUpdateTimeline)},
+  };
+  auto it = funcs.find(name);
+  return it == funcs.end() ? nullptr : it->second;  // e.g. no ReaImGui installed
 }
 
 using EntryFn = int (*)(REAPER_PLUGIN_HINSTANCE, reaper_plugin_info_t*);
@@ -118,6 +207,29 @@ int main(int argc, char** argv) {
   EXPECT(g_action.idStr && std::string(g_action.idStr) == "REACOLLAB_SHOW_WINDOW");
   EXPECT(g_action.name && std::string(g_action.name) == "ReaCollab: Show window");
   EXPECT(g_registered.count("hookcommand2") == 1);
+  EXPECT(g_registered.count("timer") == 1);
+  EXPECT(g_registered.count("csurf_inst") == 1);
+  EXPECT(g_registered.count("API_ReaCollab_Connect") == 1);
+  EXPECT(g_registered.count("APIvararg_ReaCollab_GetStatus") == 1);
+
+  // A few timer ticks while disconnected must be harmless.
+  if (g_registered.count("timer")) {
+    auto timer = reinterpret_cast<void (*)()>(g_registered["timer"]);
+    for (int i = 0; i < 3; ++i) timer();
+  }
+
+  // Script API: status JSON while disconnected.
+  if (g_registered.count("API_ReaCollab_GetStatus")) {
+    auto getStatus = reinterpret_cast<bool (*)(char*, int)>(g_registered["API_ReaCollab_GetStatus"]);
+    char buf[4096];
+    EXPECT(!getStatus(buf, sizeof(buf)));
+    EXPECT(std::string(buf).find("\"state\":\"disconnected\"") != std::string::npos);
+  }
+  if (g_registered.count("API_ReaCollab_Connect")) {
+    auto connect = reinterpret_cast<const char* (*)(const char*, const char*, const char*, const char*, bool)>(
+        g_registered["API_ReaCollab_Connect"]);
+    EXPECT(std::string(connect("", "s", "u", "p", false)).find("server") != std::string::npos);
+  }
 
   if (g_registered.count("hookcommand2")) {
     auto hook = reinterpret_cast<HookCommand2>(g_registered["hookcommand2"]);
@@ -130,9 +242,10 @@ int main(int argc, char** argv) {
     EXPECT(!hook(&midiSection, kFakeCommandId, 0, 0, 0, nullptr));      // other section
     EXPECT(g_messageBoxes == 0);
 
+    // Without ReaImGui the action explains how to install it.
     EXPECT(hook(&mainSection, kFakeCommandId, 0, 0, 0, nullptr));
     EXPECT(g_messageBoxes == 1);
-    EXPECT(g_lastMessage.find("ReaCollab") != std::string::npos);
+    EXPECT(g_lastMessage.find("ReaImGui") != std::string::npos);
   }
 
   // Unload must unregister everything.
