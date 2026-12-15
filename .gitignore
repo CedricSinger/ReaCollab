@@ -1,0 +1,21 @@
+# Build output
+extension/build/
+build/
+out/
+
+# IDE
+.vs/
+.vscode/
+.idea/
+*.user
+CMakeUserPresets.json
+
+# Server
+server/data/
+server/reacollab-server
+server/reacollab-server.exe
+*.exe
+
+# OS
+.DS_Store
+Thumbs.db

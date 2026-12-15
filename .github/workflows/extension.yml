@@ -1,0 +1,57 @@
+name: extension
+
+on:
+  push:
+    branches: [main]
+    paths: ["extension/**", ".github/workflows/extension.yml", ".gitmodules"]
+  pull_request:
+    paths: ["extension/**", ".github/workflows/extension.yml", ".gitmodules"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.preset }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            preset: windows-x64
+            artifact: extension/build/windows-x64/Release/reaper_reacollab.dll
+          - os: macos-latest
+            preset: macos-universal
+            artifact: extension/build/macos-universal/reaper_reacollab.dylib
+          # Oldest available runner for broad glibc compatibility.
+          - os: ubuntu-22.04
+            preset: linux-x64
+            artifact: extension/build/linux-x64/reaper_reacollab.so
+    defaults:
+      run:
+        working-directory: extension
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Configure
+        run: cmake --preset ${{ matrix.preset }}
+
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }} --parallel
+
+      - name: Test
+        run: ctest --preset ${{ matrix.preset }}
+
+      - name: Check universal binary
+        if: matrix.preset == 'macos-universal'
+        run: lipo -info build/macos-universal/reaper_reacollab.dylib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reaper_reacollab-${{ matrix.preset }}
+          path: ${{ matrix.artifact }}
+          if-no-files-found: error

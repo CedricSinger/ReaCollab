@@ -1,0 +1,410 @@
+# ReaCollab – Architecture & Implementation Plan
+
+> Working title: **ReaCollab** (rename freely). License: **MIT** (can be changed before first release).
+> This document is the single source of truth for implementing the project. It is written to be handed to a coding agent. Work milestone by milestone (see §15) and keep this file updated when decisions change.
+
+---
+
+## 1. Goal
+
+Real-time collaboration for **REAPER**: two or more people work remotely on the **same REAPER project**, with changes synchronized live (similar to Code Together / Live Share for code).
+
+### Core principles
+1. **No merge conflicts by design** – every object being edited is locked to one user.
+2. **No disruption while listening** – incoming changes are held back during playback/recording and applied after stop.
+3. **Shared, linear history** – every synchronized change is recorded; per-user undo/redo works on top of that history instead of REAPER's native undo.
+4. **Plugins can be exchanged** between participants (user responsibility for licensing).
+5. **Self-hosted server** – one participant hosts; typical setup is a home server reached via **Tailscale**.
+
+### Non-goals (v1)
+- Real-time audio streaming / jamming (use ReaNINJAM, SonoBus etc. alongside).
+- Merging concurrent edits on the same object.
+- Bypassing plugin copy protection or license checks in any way.
+- Cross-DAW support.
+
+---
+
+## 2. Assumptions & constraints
+
+- REAPER 7.x on Windows x64, macOS (arm64 + x86_64), Linux x64.
+- 2–5 simultaneous users per session.
+- Network: Tailscale (primary) or public HTTPS via reverse proxy (secondary). Clients only make **outgoing** connections; only the server must be reachable.
+- All REAPER API calls must happen on REAPER's **main thread**.
+- **Do not guess REAPER API signatures.** Verify every function against `reaper_plugin_functions.h` from the REAPER SDK (and the ReaImGui API for UI) before using it.
+
+---
+
+## 3. System overview
+
+```
+┌──────────────────────────── REAPER (each user) ────────────────────────────┐
+│  reaper_reacollab extension (C++)                                          │
+│   ├─ CSurf hooks (play state, selection, track list changes)              │
+│   ├─ ChangeDetector ── ChunkNormalizer ── OpBuilder                        │
+│   ├─ Applier (+ PlaybackQueue)                                             │
+│   ├─ LockTable · HistoryMirror · CollabUndo                                │
+│   ├─ MediaSync · PluginManager                                             │
+│   ├─ UI (ReaImGui windows)                                                 │
+│   └─ Net thread: WebSocket client + HTTP blob client                       │
+└──────────────────────────────┬─────────────────────────────────────────────┘
+                               │  WebSocket (JSON)  +  HTTP (blobs)
+                               │  over Tailscale (ws://) or proxy (wss://)
+┌──────────────────────────────▼─────────────────────────────────────────────┐
+│  reacollab-server (Go)                                                     │
+│   ├─ Auth / sessions / presence                                            │
+│   ├─ LockManager (authoritative)                                           │
+│   ├─ OpLog (authoritative sequence, SQLite)                                │
+│   ├─ Materialized state (latest version of every object)                   │
+│   └─ BlobStore (content-addressed: media, chunks, plugin packages)         │
+└────────────────────────────────────────────────────────────────────────────┘
+```
+
+The **server is authoritative** for: lock ownership, operation order (sequence numbers), and the current state of every object. Clients are optimistic but must accept rejections and resync.
+
+---
+
+## 4. Tech stack
+
+### Extension (client)
+| Concern | Choice |
+|---|---|
+| Language | C++20 |
+| REAPER integration | REAPER extension SDK + WDL (git submodules) |
+| Events | `IReaperControlSurface` (CSurf) callbacks + `timer` callback (main thread) |
+| UI | ReaImGui (use its C++ API binding; verify current integration method in the ReaImGui repo) |
+| WebSocket + HTTP | IXWebSocket (TLS via mbedTLS or OpenSSL, needed only for `wss://`) |
+| JSON | nlohmann/json |
+| Hashing | SHA-256 (e.g. picosha2 or the TLS library's implementation) |
+| Compression | zstd (chunks, optional in v1) |
+| Zip (plugin packages) | miniz |
+| Build | CMake + CMakePresets |
+| CI | GitHub Actions matrix: win-x64, macos-universal, linux-x64 |
+| Distribution | ReaPack repository (type `extension`) + GitHub Releases |
+
+### Server
+| Concern | Choice |
+|---|---|
+| Language | Go (single static binary) |
+| WebSocket | `github.com/coder/websocket` |
+| HTTP | Go standard library `net/http` |
+| Database | SQLite (`modernc.org/sqlite`, pure Go, no CGO) |
+| Blob storage | Local filesystem, content-addressed by SHA-256 |
+| Auth | Session password (bcrypt) → short-lived bearer token |
+| Packaging | Dockerfile + `docker-compose.yml`, plain binary releases |
+| Optional later | `tailscale.com/tsnet` to run the server as its own tailnet node |
+
+---
+
+## 5. Data model
+
+### 5.1 Synced object types
+Every synced object has a stable ID and a **state** (normalized text) whose SHA-256 is its **version hash**.
+
+| Type | ID | State source | Notes |
+|---|---|---|---|
+| `track` | track GUID | track state chunk (includes items, takes, envelopes, FX chain, sends/receives) | Main unit of sync and locking in v1 |
+| `master` | fixed `master` | master track chunk | |
+| `tracklist` | fixed `tracklist` | ordered list of track GUIDs + folder depth | Changes on add/delete/reorder |
+| `tempo` | fixed `tempo` | tempo/time-signature markers | Global |
+| `markers` | fixed `markers` | markers and regions | Global |
+| `project` | fixed `project` | selected project settings (sample rate, timebase, etc.) | Global, rarely changed |
+| `media` | SHA-256 | file content | Not locked; immutable blobs |
+
+### 5.2 Chunk normalization (critical)
+Raw chunks contain machine-specific and UI-only data. `ChunkNormalizer` must, on **send**:
+- Strip/neutralize UI-only fields that would cause noise diffs (selection state, etc.). Build the list empirically by diffing chunks before/after pure UI actions.
+- Rewrite **media file paths** (`FILE "..."` in `<SOURCE ...>` blocks) to a portable reference: `media/<sha256>/<original-filename>`.
+- Rewrite **send/receive references**: `AUXRECV` references the source track **by index**, not GUID. Convert to GUID on send, back to the receiver's local index on apply. Applying `tracklist` must happen before tracks that reference it.
+
+And on **apply**: reverse those rewrites for the local machine.
+
+Write unit tests with real sample chunks (store under `extension/tests/fixtures/`).
+
+### 5.3 Operations
+An **op** is a state-based change of one object. State-based (full snapshot of the object after the change) keeps ops idempotent and simple.
+
+```json
+{
+  "op_id": "uuid",
+  "tx_id": "uuid",
+  "seq": 1042,
+  "author": "user-id",
+  "ts": "2026-12-14T18:00:00Z",
+  "kind": "edit | create | delete | undo | redo | restore",
+  "object_type": "track",
+  "object_id": "{GUID}",
+  "before_hash": "sha256 | null",
+  "after_hash": "sha256 | null",
+  "after_state_ref": "sha256",
+  "reverts_op_id": "uuid | null",
+  "media_refs": ["sha256", "..."],
+  "fx_refs": [{"format": "VST3", "id": "...", "name": "..."}]
+}
+```
+
+- `seq` is assigned by the server only.
+- States are stored as blobs (deduplicated by hash); the op references them.
+- A **transaction** (`tx_id`) groups ops detected in the same detection tick (e.g. moving an item between tracks changes two tracks). Undo works on whole transactions.
+
+---
+
+## 6. Change detection (client)
+
+1. `timer` callback on the main thread (~30 Hz) checks `GetProjectStateChangeCount`. If unchanged, return.
+2. If changed: snapshot **only objects locked by me** plus the global objects (`tracklist`, `tempo`, `markers`, `master`, `project`). Normalize, hash, compare with last known hash.
+3. Debounce: wait ~150 ms after the last change count increment before building ops (avoids flooding during fader drags). Coalesce per object.
+4. Changed objects → one transaction → send `op.submit`.
+5. Change on an object **not** locked by me (e.g. native undo affecting someone else's track, or a plugin changing state on its own): request the lock; if denied, **revert** the object to the server's state and show a notice.
+
+Known noise source: some plugins change their state blob without user interaction (e.g. on GUI open). Mitigation: scanning only locked objects + debounce; add an ignore-list later if needed.
+
+---
+
+## 7. Locking
+
+### Rules
+- **Tracks: lock on selection.** Selecting tracks (CSurf `OnTrackSelection`) requests locks for all selected tracks. Deselecting releases them after a 2 s grace period.
+- **Items** belong to their track's lock. Moving an item to another track requires both locks.
+- **Global objects** (`tempo`, `markers`, `tracklist`, `master`, `project`): optimistic, implicit locks. On detecting a local change, request the lock; the server grants it if free (held until 2 s after the last change). If denied → revert locally + notice.
+- The server is the only authority. Lock requests are first-come-first-served.
+- Local edits made between request and grant are held in a pending buffer; on deny they are reverted.
+- Disconnect: heartbeat every 5 s; server releases all locks of a client after 15 s without heartbeat.
+
+### UI feedback
+Lock state is shown in the ReaImGui panel (list of tracks with owner name/color). Do **not** encode locks into track names or colors, since that would change the chunk and get synced.
+
+---
+
+## 8. Playback deferral
+
+- Track play state via CSurf `SetPlayState(play, pause, rec)`.
+- While playing **or recording**, incoming ops are put into `PlaybackQueue` instead of being applied. Queue is coalesced per object (only the latest state matters).
+- On stop: apply the queue in `seq` order inside one `PreventUIRefresh` block.
+- Outgoing changes are still sent immediately during playback.
+- Setting (per user): `defer_mode = always | recording_only | never`. Default `always`.
+- UI shows "N pending changes" during playback.
+
+---
+
+## 9. History & undo
+
+### Shared history
+- The server's OpLog is the shared history. Clients keep a local mirror (`HistoryMirror`) with the last N transactions and fetch older ones on demand.
+- History window (ReaImGui): list of transactions (author, time, description, affected objects).
+
+### Collab undo/redo (replaces native undo)
+- The extension registers actions **"ReaCollab: Undo"** and **"ReaCollab: Redo"**. Setup docs instruct binding them to Ctrl+Z / Ctrl+Shift+Z (Cmd on macOS).
+- **Undo:** find my most recent transaction that is not yet undone. For each op, check that the object's current hash == `after_hash`.
+  - All match → acquire locks if needed, submit a new transaction with `kind: undo`, `after_state = before_state`, `reverts_op_id` set.
+  - Any mismatch (someone else changed it since) → refuse and tell the user which object and who changed it.
+- **Redo:** same logic in reverse, restricted to transactions undone by me and not superseded.
+- Undo/redo are regular ops: they sync to everyone and appear in the history (like `git revert`).
+- **Native undo** stays available but is not recommended: its effect is detected as a normal change, so on own locked tracks it just syncs; on others' tracks it gets reverted (§6.5).
+
+### Restore to point in history
+- "Restore project to transaction X" requires **all** locks to be free (or all other users to confirm via a prompt). Creates one `restore` transaction containing every changed object.
+
+---
+
+## 10. Sessions, joining, reconnect
+
+- **Create session (host):** user opens an existing project, chooses "Start session". The extension uploads all media and every object's state; server creates the session with `seq = 0` baseline.
+- **Join:** user enters server URL + session password. The client downloads the materialized state + media into a local folder `<CollabRoot>/<session-name>/` (configurable), builds a `.rpp` from it, and opens it. The local `.rpp` is only a cache; saving locally is allowed.
+- **Reconnect:** client sends `last_seq`. Server replies with ops since then, or a full snapshot if too far behind (> 1000 ops or log compacted).
+- **Presence:** each client broadcasts user name, color, play state, edit cursor position, selected tracks (for UI only).
+
+---
+
+## 11. Media sync
+
+- When an outgoing op references a media file not yet known to the server: hash it, upload via `PUT /blobs/{sha256}` (chunked, resumable), then submit the op (or submit with `media_refs`, server holds the broadcast until blobs exist).
+- Receivers: before applying an op, ensure all `media_refs` exist locally under `<CollabRoot>/<session>/media/<sha256>/<filename>`; download missing ones. If the op is ready but media is still downloading, apply it anyway (item shows offline) and refresh when the download finishes.
+- Recording: new files are uploaded after recording stops.
+- Never sync `.reapeaks` files; REAPER regenerates them.
+- Frozen tracks: the frozen audio is regular media and syncs the same way.
+
+---
+
+## 12. Plugins
+
+### 12.1 Manifest
+Each client builds a plugin manifest on connect (and on rescan) by parsing REAPER's plugin cache files in the resource path (`reaper-vstplugins64.ini`, CLAP and AU cache files; verify exact filenames per platform) plus the JSFX folder. Entry: `{format, name, uid, filename, version (if available), platform, arch}`. Manifests are shared via the server.
+
+### 12.2 Missing plugin detection
+When an applied op's `fx_refs` contains a plugin missing from the local manifest: list it in the **Plugins** window with who has it.
+
+### 12.3 Direct transfer (user-initiated)
+1. Receiver clicks **Request**.
+2. Owner gets a prompt: plugin name, file path(s), size, requester. **Never sends automatically.** Owner can add extra folders (presets/data) manually.
+3. Owner's client zips the plugin (VST3/CLAP/AU/`.vst` are bundle directories → zip the whole bundle) and uploads it as a blob.
+4. Receiver gets a prompt showing sender, size, SHA-256, platform compatibility. On confirm, it extracts into the configured plugin folder for that format, then triggers a plugin rescan (find the correct REAPER action/API; do not hardcode an unverified action ID).
+5. Compatibility check before step 1: OS and architecture must match; otherwise the request button is disabled with an explanation.
+
+Safeguards:
+- One-time disclaimer on first use: the user is responsible for licenses; plugins are executable code; only accept from people you trust.
+- Size limit (configurable, default 2 GB).
+- Plugin packages are deleted from the server after download (or after 24 h).
+- No code that touches license files, activation, iLok or similar.
+- JSFX (plain text) use the same flow but are small; still require confirmation.
+
+### 12.4 Fallback: freeze
+"Ask owner to freeze track" sends a request; the owner freezes the track with REAPER's native freeze, which syncs as normal audio.
+
+### 12.5 Version mismatch
+If both have the plugin but versions differ, show a warning on the affected tracks.
+
+---
+
+## 13. Protocol
+
+### Transport
+- WebSocket at `/ws` (JSON text frames, one message per frame).
+- HTTP for blobs: `PUT /blobs/{sha256}`, `GET /blobs/{sha256}`, `HEAD /blobs/{sha256}`. Server verifies the hash on upload.
+- Every message has `type`, `id` (for request/response correlation), and `v` (protocol version, start at `1`).
+
+### Messages (v1)
+| Direction | Type | Purpose |
+|---|---|---|
+| C→S | `hello` | auth (session, password/token, user name, client version) |
+| S→C | `welcome` | user id, token, current seq, users, locks, plugin manifests |
+| C→S / S→C | `ping` / `pong` | heartbeat |
+| C→S | `lock.request` / `lock.release` | object ids |
+| S→C | `lock.granted` / `lock.denied` | |
+| S→all | `lock.changed` | lock table delta |
+| C→S | `op.submit` | transaction (list of ops without seq) |
+| S→C | `op.ack` / `op.reject` | assigned seqs, or reason (`lock`, `stale_before_hash`, `missing_media`) |
+| S→all | `op.broadcast` | transaction with seqs |
+| C→S | `sync.since` | last seq → ops or snapshot |
+| C↔S | `presence` | play state, cursor, selection |
+| C→S | `plugin.manifest` | own manifest |
+| C→S→C | `plugin.request` / `plugin.offer` / `plugin.decline` | transfer handshake |
+| C→S→C | `freeze.request` | ask owner to freeze |
+
+Validation on the server for `op.submit`: author holds the lock for every object, and `before_hash` equals the server's current hash. Otherwise reject; the client resyncs that object from the server.
+
+---
+
+## 14. Repository layout
+
+```
+reacollab/
+├─ ARCHITECTURE.md            (this file)
+├─ README.md                  (user-facing: what, install, quick start)
+├─ LICENSE
+├─ docs/
+│  ├─ protocol.md             (detailed message schemas)
+│  ├─ hosting-tailscale.md
+│  ├─ hosting-reverse-proxy.md
+│  └─ setup-shortcuts.md      (binding ReaCollab Undo/Redo)
+├─ extension/
+│  ├─ CMakeLists.txt
+│  ├─ CMakePresets.json
+│  ├─ vendor/                 (submodules: reaper-sdk, WDL, IXWebSocket, json, miniz)
+│  ├─ src/
+│  │  ├─ main.cpp             (entry point, registration)
+│  │  ├─ csurf.cpp/.h
+│  │  ├─ sync/                (ChangeDetector, ChunkNormalizer, Applier, PlaybackQueue, OpBuilder)
+│  │  ├─ state/               (LockTable, HistoryMirror, CollabUndo, Session)
+│  │  ├─ net/                 (WsClient, BlobClient, protocol types, thread-safe queues)
+│  │  ├─ media/               (MediaSync, hashing)
+│  │  ├─ plugins/             (Manifest, Transfer, Installer)
+│  │  └─ ui/                  (SessionWindow, HistoryWindow, PluginsWindow, Settings)
+│  └─ tests/                  (unit tests + chunk fixtures)
+├─ server/
+│  ├─ go.mod
+│  ├─ cmd/reacollab-server/main.go
+│  ├─ internal/{auth,session,lock,oplog,state,blob,ws,plugin}/
+│  ├─ Dockerfile
+│  └─ docker-compose.yml
+├─ reapack/index.xml
+└─ .github/workflows/{extension.yml,server.yml,release.yml}
+```
+
+### Threading model (extension)
+- **Net thread:** owns WebSocket/HTTP; never calls REAPER API.
+- **Main thread (`timer` callback):** drains the inbound queue, calls REAPER API, runs change detection, pushes to the outbound queue.
+- Communication only via thread-safe queues.
+
+---
+
+## 15. Milestones
+
+Each milestone ends with passing tests and a short note in `CHANGELOG.md`.
+
+**M0 – Scaffold & CI**
+Repo layout, CMake building an empty extension that loads in REAPER on all 3 platforms, Go server skeleton with `/healthz`, GitHub Actions for both.
+*Done when:* CI is green; REAPER shows the extension's action "ReaCollab: Show window".
+
+**M1 – Server core**
+Sessions, password auth, WebSocket, presence, heartbeat, LockManager, OpLog (SQLite), materialized state, blob store, op validation.
+*Done when:* Go tests cover lock races (two clients requesting the same lock concurrently), op rejection on stale hash, reconnect via `sync.since`.
+
+**M2 – Client connect, presence, locks**
+WsClient on net thread, session window (connect/disconnect, user list), lock-on-selection, lock display.
+*Done when:* two REAPER instances (use two portable installs on one machine for testing) see each other and can't lock the same track.
+
+**M3 – Object sync**
+ChunkNormalizer (with fixtures and tests), change detection, OpBuilder, Applier; sync of `track`, `master`, `tracklist`, `tempo`, `markers`; AUXRECV index↔GUID mapping; revert on unauthorized change.
+*Done when:* editing items, FX parameters, volume/pan, envelopes, adding/removing/reordering tracks and sends syncs correctly between two instances.
+
+**M4 – Playback deferral**
+PlaybackQueue, coalescing, defer modes, pending counter in UI.
+*Done when:* incoming changes during playback/recording are applied only after stop, in correct order.
+
+**M5 – Sessions & media**
+Host "Start session" upload, join flow building the local project, media upload/download with path rewriting, recording uploads.
+*Done when:* a fresh second machine can join a session with audio and get an identical-sounding project.
+
+**M6 – History & collab undo/redo**
+HistoryMirror, History window, Collab Undo/Redo actions, transaction grouping, restore-to-point.
+*Done when:* each user undoes only their own changes; undo is refused with a clear message if the object was changed by someone else since.
+
+**M7 – Plugins**
+Manifest parsing, missing-plugin view, transfer handshake, packaging/installation, compatibility check, disclaimer, freeze request, version warning.
+*Done when:* a free VST3 and a JSFX can be transferred and loaded on the other machine after rescan.
+
+**M8 – Release**
+ReaPack index, release workflow, Docker image, docs (`hosting-tailscale.md`, `hosting-reverse-proxy.md`, `setup-shortcuts.md`), README with screenshots.
+
+---
+
+## 16. Hosting
+
+### Tailscale (primary)
+- Run the server via Docker on the home server, listening on `0.0.0.0:8740` (port configurable).
+- Clients connect to `ws://<homeserver-magicdns-name>:8740/ws`. Traffic is already encrypted by WireGuard; TLS is optional.
+- Other participants need access to the node: either join the same tailnet or use Tailscale's **node sharing** to share just the server with their account. Document both.
+- Optional later: embed `tsnet` so the server appears as its own tailnet node without exposing the host.
+
+### Reverse proxy (secondary)
+- Caddy/nginx/Traefik terminates TLS → `wss://collab.example.com/ws`. Provide an example Caddyfile. Raise upload size limits for `/blobs`.
+
+### Server config (env vars / flags)
+`REACOLLAB_LISTEN`, `REACOLLAB_DATA_DIR`, `REACOLLAB_MAX_BLOB_SIZE`, `REACOLLAB_PLUGIN_TTL`, `REACOLLAB_LOG_LEVEL`.
+
+---
+
+## 17. Risks & open questions
+
+| Risk | Mitigation |
+|---|---|
+| `SetTrackStateChunk` on tracks with heavy FX can cause audio glitches or be slow | Only apply on stop (default defer mode); measure; consider finer-grained updates later (e.g. per-item via item chunks) |
+| Plugins mutating their state without user action → noise ops | Only scan locked objects; debounce; ignore list |
+| Tempo changes move items on other tracks (time-based timebase) | Treat tempo edits as global tx; document; test with different timebases |
+| Sample rate / project settings differ between users | Sync `project` object; warn on audio device sample-rate mismatch |
+| REAPER version differences in chunk format | Send REAPER version in `hello`; warn on major mismatch |
+| Large projects → slow initial join | Parallel downloads, progress UI, resumable transfers |
+| GUID duplicates (e.g. imported track templates) | Detect duplicate GUIDs on session start; regenerate locally before upload |
+
+**Open decisions:** final project name; license confirmation; whether the server should also offer a minimal web dashboard (session list, history) later.
+
+---
+
+## 18. Instructions for the implementing agent
+
+1. Work strictly milestone by milestone; do not start M(n+1) before M(n) is done and tested.
+2. Verify every REAPER and ReaImGui API call against the actual headers/docs; if something in this plan turns out to be impossible, write down the finding and propose an alternative here before working around it.
+3. Never call REAPER API off the main thread.
+4. Keep the protocol documented in `docs/protocol.md` and in sync with the code.
+5. Prefer small, reviewable commits with clear messages.
+6. Add tests alongside features (Go: `go test ./...`; extension: unit tests for normalizer, op builder, queue, undo logic).
