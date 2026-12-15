@@ -4,3 +4,11 @@
 [submodule "extension/vendor/WDL"]
 	path = extension/vendor/WDL
 	url = https://github.com/justinfrankel/WDL.git
+[submodule "extension/vendor/IXWebSocket"]
+	path = extension/vendor/IXWebSocket
+	url = https://github.com/machinezone/IXWebSocket.git
+	shallow = true
+[submodule "extension/vendor/json"]
+	path = extension/vendor/json
+	url = https://github.com/nlohmann/json.git
+	shallow = true

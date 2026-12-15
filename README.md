@@ -2,7 +2,7 @@
 
 Real-time collaboration for [REAPER](https://www.reaper.fm/): several people work remotely on the same REAPER project, and changes sync live.
 
-> **Status:** early development. The server core (M1) is done; the extension does not connect to it yet (M2). Nothing usable for end users yet. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and roadmap.
+> **Status:** early development. The extension connects to the server, shows who is online and locks the tracks you select (M2). Project changes are not synced yet (M3+), so it is not usable for real work yet. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and roadmap.
 
 ## Components
 
@@ -24,6 +24,28 @@ ctest --preset windows-x64
 ```
 
 Copy the built `reaper_reacollab.*` into REAPER's `UserPlugins` folder (*Options → Show REAPER resource path*), then restart REAPER. The action list now contains **ReaCollab: Show window**.
+
+The window needs [ReaImGui](https://github.com/cfillion/reaimgui) (install it via ReaPack: *Extensions → ReaPack → Browse packages → ReaImGui*). The build downloads ReaImGui's C++ header once at configure time; to build offline, pass `-DREACOLLAB_REAIMGUI_HEADER=/path/to/reaper_imgui_functions.h`.
+
+The network test (`reacollab_net_test`) is skipped unless a server is running and `REACOLLAB_TEST_SERVER` points to it, e.g. `REACOLLAB_TEST_SERVER=127.0.0.1:8740 ctest --preset windows-x64`.
+
+## Using it
+
+1. Start a server (see below) somewhere everyone can reach.
+2. In REAPER, run **ReaCollab: Show window**. Enter the server address (`host`, `host:port` or a `ws://` / `wss://` URL; the default port is 8740), a session name, your name and the session password. The first person ticks **Create session (I am the host)**.
+3. Selecting a track locks it for you; the others see it as "being edited by" you in their window. Deselected tracks are released after 2 seconds. A track someone else is editing cannot be locked; you get a notice, and the lock is yours automatically once it is free while the track is still selected.
+
+Server, session and name are remembered; the password is not.
+
+### Script API
+
+The extension registers ReaScript functions (Lua, EEL, Python):
+
+| Function | Returns |
+|---|---|
+| `ReaCollab_Connect(server, session, userName, password, create)` | `""` on success, otherwise an error message |
+| `ReaCollab_Disconnect()` | nothing |
+| `ReaCollab_GetStatus()` | `connected` (bool), status JSON (state, session, users, locks, notices) |
 
 ### Server
 

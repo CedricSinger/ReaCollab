@@ -170,6 +170,8 @@ Known noise source: some plugins change their state blob without user interactio
 - Local edits made between request and grant are held in a pending buffer; on deny they are reverted.
 - Disconnect: heartbeat every 5 s; server releases all locks of a client after 15 s without heartbeat.
 - Implicit locks are requested with `ttl_ms` (2000); the server expires them unless a commit on the object renews them. Multi-object locks (item moves) use `atomic: true`. *(M1)*
+- The selection is read on the main thread from the timer: on every CSurf notification (`OnTrackSelection`, `SetSurfaceSelected`, `SetTrackListChange`) and additionally polled every 250 ms, because not every selection change reaches the CSurf. A track that is selected but locked by someone else gets a notice ("locked by …"); if its lock is freed while it is still selected, the client requests it automatically. Re-selecting a track within the grace period cancels the pending release. *(M2)*
+- ReaCollab does not block editing of foreign-locked tracks in M2; it only shows the lock. Reverting such edits needs the op pipeline (M3/M4). *(M2)*
 
 ### UI feedback
 Lock state is shown in the ReaImGui panel (list of tracks with owner name/color). Do **not** encode locks into track names or colors, since that would change the chunk and get synced.

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### M2 – Client connect, presence, locks
+- Extension connects to the server over WebSocket (IXWebSocket on its own network thread, no TLS yet; messages are handled on REAPER's main thread). Reconnects with backoff (1–30 s), reuses the session token, and falls back to the password if the token expired.
+- Session window (ReaImGui): connect form (server, session, name, password, create session), disconnect, list of people with color and online state, track list with "being edited by", notices. Without ReaImGui the action explains how to install it.
+- Lock on selection: selecting a track requests its lock, deselecting releases it after 2 s. Tracks locked by others give a notice and are taken over automatically when they become free. Presence (play state, edit cursor, selected tracks) is sent at most 4 times per second. Disconnecting releases all locks.
+- ReaScript API: `ReaCollab_Connect`, `ReaCollab_Disconnect`, `ReaCollab_GetStatus`.
+- Settings (server, session, name) persist via ExtState; the password is not stored.
+- Dependencies: IXWebSocket 13.0.0 and nlohmann/json 3.12.0 as submodules; ReaImGui's C++ header (v0.10.0.5) downloaded at configure time with a pinned hash.
+- Tests: session client unit tests with a fake transport; the host test checks the new registrations (timer, control surface, script API); a network test runs two clients against a real server (both select the same track, denial notice, automatic takeover after release, presence, disconnect releases locks). CI builds the server and runs it.
+- Verified with two REAPER 7.39 instances on one machine: both see each other, and a track locked by one cannot be locked by the other.
+
 ### M1 – Server core
 - WebSocket endpoint `/ws` with `hello` handshake: session creation (optionally protected by `REACOLLAB_CREATE_PASSWORD`), bcrypt session passwords, stable user identity per name, bearer tokens (1 h sliding) for reconnects and blob access; a second connection of the same user replaces the first.
 - Presence and `user.joined` / `user.left`; heartbeat: locks are released 15 s after the last message, so quick reconnects keep them.
