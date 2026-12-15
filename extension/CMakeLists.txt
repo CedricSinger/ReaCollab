@@ -77,6 +77,10 @@ add_library(reacollab_core STATIC
   src/core/protocol.cpp
   src/core/session_client.cpp
   src/core/url.cpp
+  src/core/sha256.cpp
+  src/core/chunk.cpp
+  src/core/project_state.cpp
+  src/core/sync_engine.cpp
 )
 target_include_directories(reacollab_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -89,6 +93,7 @@ target_link_libraries(reacollab_core PUBLIC nlohmann_json)
 # ---------------------------------------------------------------------------
 add_library(reacollab_net STATIC
   src/net/ws_transport.cpp
+  src/net/blob_client.cpp
 )
 target_link_libraries(reacollab_net PUBLIC reacollab_core PRIVATE ixwebsocket)
 
@@ -101,6 +106,7 @@ add_library(reaper_reacollab SHARED
   src/plugin/app.cpp
   src/plugin/control_surface.cpp
   src/plugin/project.cpp
+  src/plugin/reaper_project.cpp
   src/plugin/script_api.cpp
   src/ui/imgui_api.cpp
   src/ui/session_window.cpp

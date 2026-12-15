@@ -80,6 +80,33 @@ void FakeSetExtState(const char* section, const char* key, const char* value, bo
   g_extState[std::string(section) + "/" + key] = value;
 }
 bool FakeReallocCmdPtr(char**, int*, int) { return false; }
+// Sync (M3): an empty project.
+int FakeAddProjectMarker2(ReaProject*, bool, double, double, const char*, int, int) { return -1; }
+int FakeCountProjectMarkers(ReaProject*, int* m, int* r) { if (m) *m = 0; if (r) *r = 0; return 0; }
+int FakeCountTempoTimeSigMarkers(ReaProject*) { return 0; }
+bool FakeDeleteProjectMarkerByIndex(ReaProject*, int) { return false; }
+bool FakeDeleteTempoTimeSigMarker(ReaProject*, int) { return false; }
+void FakeDeleteTrack(MediaTrack*) {}
+int FakeEnumProjectMarkers3(ReaProject*, int, bool*, double*, double*, const char**, int*, int*) { return 0; }
+MediaTrack* FakeGetMasterTrack(ReaProject*) { return nullptr; }
+double FakeGetMediaTrackInfo_Value(MediaTrack*, const char*) { return 0; }
+int FakeGetProjectStateChangeCount(ReaProject*) { return 0; }
+void FakeGetProjectTimeSignature2(ReaProject*, double* bpm, double* bpi) { *bpm = 120; *bpi = 4; }
+bool FakeGetSetMediaTrackInfo_String(MediaTrack*, const char*, char*, bool) { return false; }
+bool FakeGetTempoTimeSigMarker(ReaProject*, int, double*, int*, double*, double*, int*, int*, bool*) { return false; }
+bool FakeGetTrackStateChunk(MediaTrack*, char*, int, bool) { return false; }
+void FakeInsertTrackAtIndex(int, bool) {}
+bool FakeIsTrackSelected(MediaTrack*) { return false; }
+void FakePreventUIRefresh(int) {}
+bool FakeReorderSelectedTracks(int, int) { return false; }
+void FakeSetCurrentBPM(ReaProject*, double, bool) {}
+bool FakeSetMediaTrackInfo_Value(MediaTrack*, const char*, double) { return false; }
+bool FakeSetTempoTimeSigMarker(ReaProject*, int, double, int, double, double, int, int, bool) { return false; }
+void FakeSetTrackSelected(MediaTrack*, bool) {}
+bool FakeSetTrackStateChunk(MediaTrack*, const char*, bool) { return false; }
+void FakeTrackList_AdjustWindows(bool) {}
+void FakeUpdateArrange() {}
+void FakeUpdateTimeline() {}
 
 void* FakeGetFunc(const char* name) {
   static const std::map<std::string, void*> funcs = {
@@ -99,6 +126,32 @@ void* FakeGetFunc(const char* name) {
       {"GetExtState", reinterpret_cast<void*>(&FakeGetExtState)},
       {"SetExtState", reinterpret_cast<void*>(&FakeSetExtState)},
       {"realloc_cmd_ptr", reinterpret_cast<void*>(&FakeReallocCmdPtr)},
+      {"AddProjectMarker2", reinterpret_cast<void*>(&FakeAddProjectMarker2)},
+      {"CountProjectMarkers", reinterpret_cast<void*>(&FakeCountProjectMarkers)},
+      {"CountTempoTimeSigMarkers", reinterpret_cast<void*>(&FakeCountTempoTimeSigMarkers)},
+      {"DeleteProjectMarkerByIndex", reinterpret_cast<void*>(&FakeDeleteProjectMarkerByIndex)},
+      {"DeleteTempoTimeSigMarker", reinterpret_cast<void*>(&FakeDeleteTempoTimeSigMarker)},
+      {"DeleteTrack", reinterpret_cast<void*>(&FakeDeleteTrack)},
+      {"EnumProjectMarkers3", reinterpret_cast<void*>(&FakeEnumProjectMarkers3)},
+      {"GetMasterTrack", reinterpret_cast<void*>(&FakeGetMasterTrack)},
+      {"GetMediaTrackInfo_Value", reinterpret_cast<void*>(&FakeGetMediaTrackInfo_Value)},
+      {"GetProjectStateChangeCount", reinterpret_cast<void*>(&FakeGetProjectStateChangeCount)},
+      {"GetProjectTimeSignature2", reinterpret_cast<void*>(&FakeGetProjectTimeSignature2)},
+      {"GetSetMediaTrackInfo_String", reinterpret_cast<void*>(&FakeGetSetMediaTrackInfo_String)},
+      {"GetTempoTimeSigMarker", reinterpret_cast<void*>(&FakeGetTempoTimeSigMarker)},
+      {"GetTrackStateChunk", reinterpret_cast<void*>(&FakeGetTrackStateChunk)},
+      {"InsertTrackAtIndex", reinterpret_cast<void*>(&FakeInsertTrackAtIndex)},
+      {"IsTrackSelected", reinterpret_cast<void*>(&FakeIsTrackSelected)},
+      {"PreventUIRefresh", reinterpret_cast<void*>(&FakePreventUIRefresh)},
+      {"ReorderSelectedTracks", reinterpret_cast<void*>(&FakeReorderSelectedTracks)},
+      {"SetCurrentBPM", reinterpret_cast<void*>(&FakeSetCurrentBPM)},
+      {"SetMediaTrackInfo_Value", reinterpret_cast<void*>(&FakeSetMediaTrackInfo_Value)},
+      {"SetTempoTimeSigMarker", reinterpret_cast<void*>(&FakeSetTempoTimeSigMarker)},
+      {"SetTrackSelected", reinterpret_cast<void*>(&FakeSetTrackSelected)},
+      {"SetTrackStateChunk", reinterpret_cast<void*>(&FakeSetTrackStateChunk)},
+      {"TrackList_AdjustWindows", reinterpret_cast<void*>(&FakeTrackList_AdjustWindows)},
+      {"UpdateArrange", reinterpret_cast<void*>(&FakeUpdateArrange)},
+      {"UpdateTimeline", reinterpret_cast<void*>(&FakeUpdateTimeline)},
   };
   auto it = funcs.find(name);
   return it == funcs.end() ? nullptr : it->second;  // e.g. no ReaImGui installed

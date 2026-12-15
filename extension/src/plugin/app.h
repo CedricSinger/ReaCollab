@@ -5,8 +5,11 @@
 #include <vector>
 
 #include "core/session_client.h"
+#include "core/sync_engine.h"
+#include "net/blob_client.h"
 #include "net/ws_transport.h"
 #include "plugin/project.h"
+#include "plugin/reaper_project.h"
 
 struct reaper_plugin_info_t;
 
@@ -58,6 +61,7 @@ class App {
   void Disconnect();
 
   SessionClient& Client() { return client_; }
+  const SyncEngine& Sync() const { return engine_; }
   Settings& GetSettings() { return settings_; }
   std::vector<TrackRow> TrackRows() const;
   std::string StatusJson() const;
@@ -69,16 +73,24 @@ class App {
   bool Register(reaper_plugin_info_t* rec);
   void Unregister();
   void SyncProjectState(double now);
+  void Tick();
+  void ReportError(const char* what);
 
   Settings settings_;
   net::WsTransport transport_;
   SessionClient client_;
+  ReaperProject project_;
+  net::BlobClient blobs_;
+  SyncEngine engine_;
+  std::string httpBase_;
+  std::string blobToken_;
   std::unique_ptr<ControlSurface> surface_;
   std::unique_ptr<ui::SessionWindow> window_;
 
   bool projectDirty_ = true;
   double lastProjectPoll_ = 0;
   std::vector<TrackInfo> tracks_;
+  double lastErrorReport_ = -1e9;
 };
 
 double MonotonicSeconds();

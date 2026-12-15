@@ -72,7 +72,10 @@ void Settings::Save() const {
 // Lifecycle
 // ---------------------------------------------------------------------------
 
-App::App() : client_(transport_, MonotonicSeconds) {}
+App::App()
+    : client_(transport_, MonotonicSeconds), engine_(client_, project_, blobs_, MonotonicSeconds) {
+  client_.SetListener(&engine_);
+}
 
 App::~App() = default;
 
@@ -124,10 +127,34 @@ void App::Unregister() {
 // ---------------------------------------------------------------------------
 
 void App::OnTimer() {
+  // Nothing may throw into REAPER's timer.
+  try {
+    Tick();
+  } catch (const std::exception& e) {
+    ReportError(e.what());
+  } catch (...) {
+    ReportError("unknown error");
+  }
+}
+
+void App::ReportError(const char* what) {
+  const double now = MonotonicSeconds();
+  if (now - lastErrorReport_ < 10) return;  // don't flood the console
+  lastErrorReport_ = now;
+  ShowConsoleMsg((std::string("ReaCollab: internal error: ") + what + "\n").c_str());
+}
+
+void App::Tick() {
   const double now = MonotonicSeconds();
   transport_.Poll(client_);
+  if (client_.Token() != blobToken_) {
+    blobToken_ = client_.Token();
+    blobs_.Configure(httpBase_, blobToken_);
+  }
+  blobs_.Poll(engine_);
   SyncProjectState(now);
   client_.Tick();
+  engine_.Tick();
   window_->Frame();
 }
 
@@ -165,6 +192,8 @@ std::string App::Connect(const Settings& s) {
   p.clientVersion = std::string(Version());
   p.reaperVersion = GetAppVersion();
   projectDirty_ = true;
+  httpBase_ = url->http;
+  blobs_.Configure(httpBase_, client_.Token());
   client_.Connect(p);
   return "";
 }
@@ -202,7 +231,11 @@ std::string App::StatusJson() const {
   j["status"] = client_.Status();
   j["session"] = client_.Session();
   j["user_id"] = client_.UserId();
-  j["seq"] = client_.Seq();
+  j["seq"] = engine_.Seq();
+  j["sync"] = {{"phase", ToString(engine_.GetPhase())},
+               {"status", engine_.StatusText()},
+               {"pending_incoming", engine_.PendingIncoming()},
+               {"busy", engine_.Busy()}};
   json users = json::array();
   for (const auto& u : client_.Users())
     users.push_back({{"id", u.id}, {"name", u.name}, {"color", u.color}, {"online", u.online}});
@@ -216,7 +249,7 @@ std::string App::StatusJson() const {
   for (const auto& n : client_.Notices())
     notices.push_back({{"object", n.object.id}, {"holder_name", n.holderName}, {"text", n.text}});
   j["notices"] = notices;
-  return j.dump();
+  return j.dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
 }  // namespace reacollab::plugin

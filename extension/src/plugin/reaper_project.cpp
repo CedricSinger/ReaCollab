@@ -1,0 +1,235 @@
+#include "plugin/reaper_project.h"
+
+#include <cstring>
+#include <set>
+
+#include "core/chunk.h"
+#include "core/project_state.h"
+#include "reaper_api.h"
+
+namespace reacollab::plugin {
+
+using proto::ObjectRef;
+
+namespace {
+
+constexpr size_t kInitialChunkBuffer = 1u << 20;
+constexpr size_t kMaxChunkBuffer = 512u << 20;
+
+std::string Guid(MediaTrack* tr) {
+  char buf[64] = {};
+  if (const GUID* g = GetTrackGUID(tr)) guidToString(g, buf);
+  return buf;
+}
+
+std::vector<MediaTrack*> Tracks() {
+  std::vector<MediaTrack*> out;
+  const int n = CountTracks(nullptr);
+  for (int i = 0; i < n; ++i)
+    if (MediaTrack* tr = GetTrack(nullptr, i)) out.push_back(tr);
+  return out;
+}
+
+MediaTrack* FindTrack(const std::string& guid) {
+  for (MediaTrack* tr : Tracks())
+    if (Guid(tr) == guid) return tr;
+  return nullptr;
+}
+
+int IndexOf(MediaTrack* tr) {
+  const auto all = Tracks();
+  for (size_t i = 0; i < all.size(); ++i)
+    if (all[i] == tr) return int(i);
+  return -1;
+}
+
+void SetGuid(MediaTrack* tr, const std::string& guid) {
+  std::string buf = guid;
+  buf.push_back('\0');
+  GetSetMediaTrackInfo_String(tr, "GUID", buf.data(), true);
+}
+
+state::TempoMap ReadTempo() {
+  state::TempoMap t;
+  double bpm = 120, bpi = 4;
+  GetProjectTimeSignature2(nullptr, &bpm, &bpi);
+  t.bpm = bpm;
+  const int n = CountTempoTimeSigMarkers(nullptr);
+  for (int i = 0; i < n; ++i) {
+    double time = 0, beat = 0, mbpm = 0;
+    int measure = 0, num = 0, denom = 0;
+    bool linear = false;
+    if (GetTempoTimeSigMarker(nullptr, i, &time, &measure, &beat, &mbpm, &num, &denom, &linear))
+      t.markers.push_back({time, mbpm, num, denom, linear});
+  }
+  return t;
+}
+
+void ApplyTempo(const state::TempoMap& t) {
+  for (int i = CountTempoTimeSigMarkers(nullptr) - 1; i >= 0; --i) DeleteTempoTimeSigMarker(nullptr, i);
+  SetCurrentBPM(nullptr, t.bpm, false);
+  for (const auto& m : t.markers)
+    SetTempoTimeSigMarker(nullptr, -1, m.time, -1, -1, m.bpm, m.num, m.denom, m.linear);
+}
+
+std::vector<state::Marker> ReadMarkers() {
+  std::vector<state::Marker> out;
+  for (int i = 0;; ++i) {
+    bool isrgn = false;
+    double pos = 0, end = 0;
+    const char* name = nullptr;
+    int number = 0, color = 0;
+    if (EnumProjectMarkers3(nullptr, i, &isrgn, &pos, &end, &name, &number, &color) == 0) break;
+    out.push_back({isrgn, pos, isrgn ? end : 0, number, color, name ? name : ""});
+  }
+  return out;
+}
+
+void ApplyMarkers(const std::vector<state::Marker>& markers) {
+  for (int i = CountProjectMarkers(nullptr, nullptr, nullptr) - 1; i >= 0; --i)
+    DeleteProjectMarkerByIndex(nullptr, i);
+  for (const auto& m : markers) AddProjectMarker2(nullptr, m.region, m.pos, m.end, m.name.c_str(), m.number, m.color);
+}
+
+}  // namespace
+
+int ReaperProject::ChangeCount() { return GetProjectStateChangeCount(nullptr); }
+
+std::string ReaperProject::ReadChunk(MediaTrack* tr) {
+  if (buf_.size() < kInitialChunkBuffer) buf_.resize(kInitialChunkBuffer);
+  for (;;) {
+    buf_[0] = 0;
+    const bool ok = GetTrackStateChunk(tr, buf_.data(), int(buf_.size()), false);
+    const size_t len = strnlen(buf_.data(), buf_.size());
+    if (ok && len + 1 < buf_.size()) return std::string(buf_.data(), len);
+    if (buf_.size() >= kMaxChunkBuffer) return {};
+    buf_.resize(buf_.size() * 4);  // too small (or failed): retry with more room
+  }
+}
+
+std::map<std::string, LocalObject> ReaperProject::ReadAll() {
+  std::map<std::string, LocalObject> out;
+  const auto tracks = Tracks();
+  std::vector<std::string> guids;
+  guids.reserve(tracks.size());
+  for (MediaTrack* tr : tracks) guids.push_back(Guid(tr));
+  const chunk::IndexToGuid indexToGuid = [&](int i) -> std::optional<std::string> {
+    if (i < 0 || size_t(i) >= guids.size()) return std::nullopt;
+    return guids[size_t(i)];
+  };
+
+  std::vector<state::TrackListEntry> list;
+  for (size_t i = 0; i < tracks.size(); ++i) {
+    const ObjectRef ref = ObjectRef::Track(guids[i]);
+    out[ref.Key()] = {ref, chunk::Normalize(ReadChunk(tracks[i]), chunk::Kind::Track, indexToGuid)};
+    list.push_back({guids[i], int(GetMediaTrackInfo_Value(tracks[i], "I_FOLDERDEPTH"))});
+  }
+  auto put = [&](const char* type, std::string st) {
+    const ObjectRef ref{type, type};
+    out[ref.Key()] = {ref, std::move(st)};
+  };
+  put("tracklist", state::FormatTrackList(list));
+  if (MediaTrack* master = GetMasterTrack(nullptr))
+    put("master", chunk::Normalize(ReadChunk(master), chunk::Kind::Master, indexToGuid));
+  put("tempo", state::FormatTempo(ReadTempo()));
+  put("markers", state::FormatMarkers(ReadMarkers()));
+  return out;
+}
+
+void ReaperProject::ApplyTrackList(const std::string& st) {
+  const auto list = state::ParseTrackList(st);
+  if (!list) return;
+  for (const auto& e : *list)
+    if (!FindTrack(e.guid)) {
+      InsertTrackAtIndex(CountTracks(nullptr), false);
+      SetGuid(GetTrack(nullptr, CountTracks(nullptr) - 1), e.guid);
+    }
+  bool inOrder = true;
+  for (size_t i = 0; i < list->size() && inOrder; ++i) inOrder = IndexOf(FindTrack((*list)[i].guid)) == int(i);
+  // Move each listed track into place (ReorderSelectedTracks moves the selected tracks).
+  // Without folders first, so that moving a folder parent cannot take other tracks along.
+  if (!inOrder)
+    for (MediaTrack* t : Tracks()) SetMediaTrackInfo_Value(t, "I_FOLDERDEPTH", 0);
+  for (size_t i = 0; i < list->size() && !inOrder; ++i) {
+    MediaTrack* tr = FindTrack((*list)[i].guid);
+    if (!tr || IndexOf(tr) == int(i)) continue;
+    for (MediaTrack* t : Tracks()) SetTrackSelected(t, t == tr);
+    ReorderSelectedTracks(int(i), 0);
+  }
+  for (const auto& e : *list)
+    if (MediaTrack* tr = FindTrack(e.guid)) SetMediaTrackInfo_Value(tr, "I_FOLDERDEPTH", e.folderDepth);
+}
+
+void ReaperProject::Apply(const std::vector<Change>& changes) {
+  std::set<std::string> selected;
+  for (MediaTrack* tr : Tracks())
+    if (IsTrackSelected(tr)) selected.insert(Guid(tr));
+
+  PreventUIRefresh(1);
+  for (const auto& c : changes)
+    if (c.object.type == "tracklist" && c.state) ApplyTrackList(*c.state);
+  for (const auto& c : changes)
+    if (c.object.type == "track" && !c.state)
+      if (MediaTrack* tr = FindTrack(c.object.id)) DeleteTrack(tr);
+
+  for (const auto& c : changes) {
+    if (c.object.type != "track" || !c.state) continue;
+    MediaTrack* tr = FindTrack(c.object.id);
+    if (!tr) {  // not in any tracklist yet: add it at the end
+      InsertTrackAtIndex(CountTracks(nullptr), false);
+      tr = GetTrack(nullptr, CountTracks(nullptr) - 1);
+      SetGuid(tr, c.object.id);
+    }
+    const auto tracks = Tracks();
+    std::vector<std::string> guids;
+    for (MediaTrack* t : tracks) guids.push_back(Guid(t));
+    const chunk::GuidToIndex guidToIndex = [&](const std::string& g) -> std::optional<int> {
+      for (size_t i = 0; i < guids.size(); ++i)
+        if (guids[i] == g) return int(i);
+      return std::nullopt;
+    };
+    const std::string raw = chunk::Denormalize(*c.state, chunk::Kind::Track, ReadChunk(tr), guidToIndex);
+    SetTrackStateChunk(tr, raw.c_str(), false);
+  }
+
+  for (const auto& c : changes) {
+    if (!c.state) continue;
+    if (c.object.type == "master") {
+      if (MediaTrack* master = GetMasterTrack(nullptr)) {
+        const std::string raw = chunk::Denormalize(*c.state, chunk::Kind::Master, ReadChunk(master), {});
+        SetTrackStateChunk(master, raw.c_str(), false);
+      }
+    } else if (c.object.type == "tempo") {
+      if (auto t = state::ParseTempo(*c.state)) ApplyTempo(*t);
+    } else if (c.object.type == "markers") {
+      if (auto m = state::ParseMarkers(*c.state)) ApplyMarkers(*m);
+    }
+  }
+
+  for (MediaTrack* tr : Tracks()) {
+    const bool want = selected.count(Guid(tr)) > 0;
+    if (IsTrackSelected(tr) != want) SetTrackSelected(tr, want);
+  }
+  PreventUIRefresh(-1);
+  TrackList_AdjustWindows(false);
+  UpdateArrange();
+  UpdateTimeline();
+}
+
+std::string ReaperProject::DisplayName(const ObjectRef& o) {
+  if (o.type == "track") {
+    if (MediaTrack* tr = FindTrack(o.id)) {
+      char name[256] = {};
+      GetTrackName(tr, name, sizeof name);
+      return "track " + std::to_string(IndexOf(tr) + 1) + " \"" + name + "\"";
+    }
+    return "a track";
+  }
+  if (o.type == "master") return "the master track";
+  if (o.type == "tracklist") return "the track list";
+  if (o.type == "tempo") return "the tempo map";
+  if (o.type == "markers") return "the markers";
+  return o.Key();
+}
+
+}  // namespace reacollab::plugin

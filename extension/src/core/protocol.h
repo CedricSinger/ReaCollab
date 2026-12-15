@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -79,6 +80,58 @@ struct Error {
   std::string message;
 };
 
+// One object change (state-based, see ARCHITECTURE.md §5.3).
+struct Op {
+  std::string opId;
+  std::string kind;  // create | edit | delete (undo/redo/restore: M6)
+  ObjectRef object;
+  std::optional<std::string> beforeHash;
+  std::optional<std::string> afterHash;
+  std::optional<std::string> afterState;  // inline state (optional)
+  int64_t seq = 0;                        // assigned by the server
+};
+
+struct Transaction {
+  std::string txId;
+  std::string author;
+  std::vector<Op> ops;
+};
+
+struct OpAck {
+  std::string txId;
+  std::vector<int64_t> seqs;
+};
+
+struct Conflict {
+  ObjectRef object;
+  std::string holder;                      // reason "lock"
+  std::optional<std::string> currentHash;  // reason "stale_before_hash"
+};
+
+struct OpReject {
+  std::string txId;
+  std::string reason;  // lock | stale_before_hash | missing_state | missing_media | invalid
+  std::string message;
+  std::vector<Conflict> conflicts;
+  std::vector<std::string> missing;
+};
+
+struct SnapshotObject {
+  ObjectRef object;
+  std::string hash;
+  int64_t seq = 0;
+};
+
+struct Snapshot {
+  int64_t seq = 0;
+  std::vector<SnapshotObject> objects;
+};
+
+struct SyncOps {
+  int64_t seq = 0;
+  std::vector<Transaction> transactions;
+};
+
 // Parsed envelope of an incoming message. `body` holds the full message.
 struct Incoming {
   std::string type;
@@ -97,6 +150,8 @@ std::string MakeLockRequest(const std::string& id, const std::vector<ObjectRef>&
                             int64_t ttlMs = 0, bool atomic = false);
 std::string MakeLockRelease(const std::string& id, const std::vector<ObjectRef>& objs);
 std::string MakePresence(const Presence& p);
+std::string MakeOpSubmit(const std::string& id, const std::string& txId, const std::vector<Op>& ops);
+std::string MakeSyncSince(const std::string& id, int64_t lastSeq);
 
 // Deserializers (throw nlohmann::json::exception on malformed input).
 Welcome ParseWelcome(const json& j);
@@ -105,5 +160,16 @@ std::vector<LockInfo> ParseLockChanged(const json& j);
 User ParseUserEvent(const json& j);
 std::pair<std::string, Presence> ParsePresence(const json& j);  // user id, presence
 Error ParseError(const json& j);
+Transaction ParseTransaction(const json& j);  // op.broadcast, or an entry of sync.ops
+OpAck ParseOpAck(const json& j);
+OpReject ParseOpReject(const json& j);
+Snapshot ParseSnapshot(const json& j);
+SyncOps ParseSyncOps(const json& j);
+
+// Random UUID v4 for tx_id / op_id.
+std::string NewUuid();
+
+// JSON strings must be valid UTF-8; other states travel as blobs.
+bool IsValidUtf8(std::string_view s);
 
 }  // namespace reacollab::proto

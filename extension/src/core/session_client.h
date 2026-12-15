@@ -58,6 +58,18 @@ struct Notice {
   std::string text;
 };
 
+// Receives session events (the sync engine). All calls happen on the client's thread.
+class SessionListener {
+ public:
+  virtual ~SessionListener() = default;
+  virtual void OnSessionStarted() {}  // welcome received (first connect and every reconnect)
+  virtual void OnConnectionLost() {}  // reconnecting; session state is kept
+  virtual void OnSessionEnded() {}    // Disconnect() or Connect() to something else
+  // op.ack, op.reject, op.broadcast, sync.ops, sync.snapshot, and error responses.
+  virtual void OnSessionMessage(const proto::Incoming& in) { (void)in; }
+  virtual void OnLocksChanged() {}  // lock.result or lock.changed processed
+};
+
 class SessionClient {
  public:
   using Clock = std::function<double()>;  // monotonic seconds
@@ -90,6 +102,20 @@ class SessionClient {
   void SetSelectedTracks(const std::vector<std::string>& guids);
   void SetPresence(const proto::Presence& p);
 
+  void SetListener(SessionListener* l) { listener_ = l; }
+
+  // For the sync engine.
+  // Requests locks; quiet: no "locked by" notice for denials. Returns the request id.
+  std::string RequestLocks(const std::vector<proto::ObjectRef>& objs, int64_t ttlMs, bool quiet);
+  // A lock that is about to be released (not selected) is kept for another grace period.
+  void KeepLock(const proto::ObjectRef& o);
+  std::string NextRequestId() { return NextId(); }
+  void SendText(const std::string& text) { Send(text); }
+  void AddNotice(Notice n);
+  bool IsHost() const { return params_.create; }
+  // Identifies the session across reconnects (server URL, session, user).
+  std::string SessionKey() const { return params_.url + "|" + params_.session + "|" + userId_; }
+
   // State.
   ConnState State() const { return state_; }
   const std::string& Status() const { return status_; }
@@ -119,12 +145,12 @@ class SessionClient {
   void RequestMissingLocks();
   void ScheduleRelease(const std::string& key, const proto::ObjectRef& o);
   void ReleaseDue(bool all);
-  void AddNotice(Notice n);
   void UpsertUser(const proto::User& u);
   void ResetSessionState();
 
   Transport& transport_;
   Clock clock_;
+  SessionListener* listener_ = nullptr;
   Timing timing_;
 
   ConnectParams params_;
@@ -150,6 +176,7 @@ class SessionClient {
   std::map<std::string, proto::LockInfo> locks_;               // by object key
   std::map<std::string, std::vector<proto::ObjectRef>> pendingRequests_;  // request id -> objects
   std::set<std::string> pendingKeys_;
+  std::set<std::string> quietRequests_;
   std::map<std::string, std::pair<double, proto::ObjectRef>> pendingRelease_;  // key -> (due, obj)
 
   std::set<std::string> selected_;  // track GUIDs

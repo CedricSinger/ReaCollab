@@ -1,0 +1,394 @@
+#include "core/sha256.h"
+#include "core/sync_engine.h"
+#include "fake_project.h"
+#include "test.h"
+
+using reacollab::Sha256Hex;
+using reacollab::SyncEngine;
+using reacollab::proto::json;
+
+namespace {
+
+const std::string kA = "{00000000-0000-0000-0000-00000000000A}";
+const std::string kB = "{00000000-0000-0000-0000-00000000000B}";
+const std::string kC = "{00000000-0000-0000-0000-00000000000C}";
+
+struct Transport : reacollab::Transport {
+  std::vector<json> sent;
+  void Open(const std::string&) override {}
+  void Close() override {}
+  void Send(const std::string& text) override { sent.push_back(json::parse(text)); }
+  std::vector<json> Take(const std::string& type) {
+    std::vector<json> out, rest;
+    for (auto& m : sent) (m["type"] == type ? out : rest).push_back(m);
+    sent = rest;
+    return out;
+  }
+};
+
+struct Blobs : reacollab::BlobTransfer {
+  std::vector<std::string> fetches;
+  std::vector<std::string> stores;
+  void Fetch(const std::string& hash) override { fetches.push_back(hash); }
+  void Store(const std::string& hash, const std::string&) override { stores.push_back(hash); }
+};
+
+json Ref(const std::string& type, const std::string& id) { return {{"type", type}, {"id", id}}; }
+json TrackRef(const std::string& guid) { return Ref("track", guid); }
+
+struct Fixture {
+  Transport t;
+  Blobs blobs;
+  FakeProject project;
+  double now = 100;
+  reacollab::SessionClient client{t, [this] { return now; }};
+  SyncEngine engine{client, project, blobs, [this] { return now; }};
+
+  Fixture() {
+    client.SetListener(&engine);
+    project.tracks = {{kA, 0, "TRACK A v1\n"}, {kB, 0, "TRACK B v1\n"}};
+  }
+
+  void Server(const json& msg) { client.OnMessage(msg.dump()); }
+
+  void Tick(double dt = 0.2) {
+    now += dt;
+    client.Tick();
+    engine.Tick();
+  }
+
+  // Connects and answers the hello. Returns the sync.since request.
+  json Connect(const std::string& userId, bool host, json locks = json::array()) {
+    client.Connect({"ws://h:8740/ws", "demo", userId, "pw", "", host, "", "0.3", "7.39"});
+    client.OnOpen();
+    auto hello = t.Take("hello").at(0);
+    Server({{"type", "welcome"}, {"id", hello["id"]}, {"v", 1}, {"user_id", userId}, {"token", "tok"},
+            {"seq", 0},
+            {"users", json::array({{{"id", userId}, {"name", userId}, {"online", true}},
+                                   {{"id", "other"}, {"name", "Other"}, {"online", true}}})},
+            {"locks", locks}});
+    auto sync = t.Take("sync.since");
+    CHECK(sync.size() == 1);
+    return sync.empty() ? json{} : sync.at(0);
+  }
+
+  void Snapshot(const json& req, int64_t seq, json objects) {
+    Server({{"type", "sync.snapshot"}, {"id", req["id"]}, {"v", 1}, {"seq", seq}, {"objects", objects}});
+  }
+
+  // Grants every pending lock request.
+  int GrantLocks() {
+    int n = 0;
+    for (auto& r : t.Take("lock.request")) {
+      Server({{"type", "lock.result"}, {"id", r["id"]}, {"v", 1}, {"granted", r["objects"]},
+              {"denied", json::array()}});
+      ++n;
+    }
+    return n;
+  }
+
+  // Acks the pending op.submit and returns it.
+  json AckSubmit(int64_t firstSeq) {
+    auto subs = t.Take("op.submit");
+    CHECK(subs.size() == 1);
+    if (subs.empty()) return {};
+    json seqs = json::array();
+    for (size_t i = 0; i < subs[0]["ops"].size(); ++i) seqs.push_back(firstSeq + int64_t(i));
+    Server({{"type", "op.ack"}, {"id", subs[0]["id"]}, {"v", 1}, {"tx_id", subs[0]["tx_id"]}, {"seqs", seqs}});
+    return subs[0];
+  }
+
+  // A connected host whose project is published (seq 1..N).
+  void PublishedHost() {
+    auto req = Connect("me", true);
+    Snapshot(req, 0, json::array());
+    Tick();
+    Tick();
+    CHECK(GrantLocks() == 2);  // tracks, then the globals with a TTL
+    Tick();
+    AckSubmit(1);
+    Tick();
+  }
+
+  json OpFor(const json& submit, const std::string& type, const std::string& id) {
+    for (const auto& op : submit["ops"])
+      if (op["object_type"] == type && op["object_id"] == id) return op;
+    return {};
+  }
+
+  void Broadcast(int64_t seq, const std::string& type, const std::string& id, const std::string& kind,
+                 const std::optional<std::string>& before, const std::optional<std::string>& state) {
+    json op{{"op_id", "op" + std::to_string(seq)}, {"seq", seq},       {"kind", kind},
+            {"object_type", type},                {"object_id", id}, {"before_hash", nullptr},
+            {"after_hash", nullptr}};
+    if (before) op["before_hash"] = Sha256Hex(*before);
+    if (state) {
+      op["after_hash"] = Sha256Hex(*state);
+      op["after_state"] = *state;
+    }
+    Server({{"type", "op.broadcast"}, {"v", 1}, {"tx_id", "tx" + std::to_string(seq)}, {"author", "other"},
+            {"ops", json::array({op})}});
+  }
+};
+
+}  // namespace
+
+TEST_CASE("sync: the host publishes its project into an empty session") {
+  Fixture f;
+  auto req = f.Connect("me", true);
+  CHECK(req["last_seq"] == -1);
+  f.Snapshot(req, 0, json::array());
+  f.Tick();
+  CHECK(f.engine.GetPhase() == SyncEngine::Phase::Ready);
+  f.Tick();  // debounce over: everything is new, locks first
+  auto locks = f.t.Take("lock.request");
+  CHECK(locks.size() == 2);
+  CHECK(f.t.Take("op.submit").empty());
+  bool sawTtl = false;
+  for (auto& l : locks) {
+    if (l.value("ttl_ms", 0) == 2000) {
+      sawTtl = true;
+      CHECK(l["objects"].size() == 4);  // tracklist, master, tempo, markers
+    } else {
+      CHECK(l["objects"].size() == 2);  // the two tracks
+    }
+    f.Server({{"type", "lock.result"}, {"id", l["id"]}, {"v", 1}, {"granted", l["objects"]},
+              {"denied", json::array()}});
+  }
+  CHECK(sawTtl);
+  f.Tick();
+  auto sub = f.AckSubmit(1);
+  CHECK(sub["ops"].size() == 6);
+  auto opA = f.OpFor(sub, "track", kA);
+  CHECK(opA["kind"] == "create");
+  CHECK(opA["before_hash"].is_null());
+  CHECK(opA["after_state"] == "TRACK A v1\n");
+  CHECK(opA["after_hash"] == Sha256Hex("TRACK A v1\n"));
+  f.Tick();
+  f.Tick();
+  CHECK(f.t.Take("op.submit").empty());  // nothing more to send
+  CHECK(f.engine.Seq() == 6);
+  CHECK(f.engine.StatusText() == "In sync");
+}
+
+TEST_CASE("sync: a local edit of a held track is sent as an edit") {
+  Fixture f;
+  f.PublishedHost();
+  f.project.Edit(kA, "TRACK A v2\n");
+  f.Tick(0.05);
+  CHECK(f.t.Take("op.submit").empty());  // still debouncing
+  f.Tick();  // still holds the lock from publishing: sent right away
+  auto sub = f.AckSubmit(7);
+  CHECK(sub["ops"].size() == 1);
+  CHECK(sub["ops"][0]["kind"] == "edit");
+  CHECK(sub["ops"][0]["before_hash"] == Sha256Hex("TRACK A v1\n"));
+  CHECK(sub["ops"][0]["after_state"] == "TRACK A v2\n");
+  f.Tick();
+  CHECK(f.t.Take("op.submit").empty());
+}
+
+TEST_CASE("sync: joining replaces the local project with the session's") {
+  Fixture f;
+  f.project.tracks = {{kA, 0, "TRACK A old\n"}, {kC, 0, "TRACK C local only\n"}};
+  const std::string tl = reacollab::state::FormatTrackList({{kA, 0}, {kB, 0}});
+  const std::string master = "MASTER vol=1\n";  // same as local: no download needed
+  auto req = f.Connect("me", false);
+  json objects = json::array({
+      {{"object", Ref("tracklist", "tracklist")}, {"hash", Sha256Hex(tl)}, {"seq", 3}},
+      {{"object", Ref("master", "master")}, {"hash", Sha256Hex(master)}, {"seq", 1}},
+      {{"object", TrackRef(kA)}, {"hash", Sha256Hex("TRACK A server\n")}, {"seq", 4}},
+      {{"object", TrackRef(kB)}, {"hash", Sha256Hex("TRACK B server\n")}, {"seq", 5}},
+  });
+  f.Snapshot(req, 5, objects);
+  f.Tick();
+  CHECK(f.engine.GetPhase() == SyncEngine::Phase::Syncing);
+  CHECK(f.blobs.fetches.size() == 3);  // tracklist, A, B (master is equal)
+  f.engine.OnBlobFetched(Sha256Hex(tl), tl);
+  f.engine.OnBlobFetched(Sha256Hex("TRACK A server\n"), std::string("TRACK A server\n"));
+  f.engine.OnBlobFetched(Sha256Hex("TRACK B server\n"), std::string("corrupt"));  // hash mismatch
+  f.Tick();
+  CHECK(f.engine.GetPhase() == SyncEngine::Phase::Syncing);
+  f.Tick(3);  // retry after the delay
+  CHECK(f.blobs.fetches.size() == 4);
+  f.engine.OnBlobFetched(Sha256Hex("TRACK B server\n"), std::string("TRACK B server\n"));
+  f.Tick();
+  CHECK(f.engine.GetPhase() == SyncEngine::Phase::Ready);
+  CHECK(f.project.tracks.size() == 2);
+  CHECK(f.project.tracks[0].guid == kA);
+  CHECK(f.project.State(kA) == "TRACK A server\n");
+  CHECK(f.project.State(kB) == "TRACK B server\n");
+  CHECK(f.project.Find(kC) == f.project.tracks.end());
+  f.Tick();
+  f.Tick();
+  // tempo and markers do not exist on the server yet: they are created (implicit locks).
+  auto locks = f.t.Take("lock.request");
+  CHECK(locks.size() == 1);
+  CHECK(locks.size() == 1 && locks[0]["objects"].size() == 2);
+  CHECK(f.engine.Seq() == 5);
+}
+
+TEST_CASE("sync: a non-host waits for the host, then takes its project") {
+  Fixture f;
+  auto req = f.Connect("me", false);
+  f.Snapshot(req, 0, json::array());
+  f.Tick();
+  CHECK(f.engine.GetPhase() == SyncEngine::Phase::WaitingForHost);
+  f.project.Edit(kA, "TRACK A local edit\n");
+  f.Tick();
+  f.Tick();
+  CHECK(f.t.Take("lock.request").empty());  // nothing is sent while waiting
+
+  const std::string tl = reacollab::state::FormatTrackList({{kC, 0}});
+  json ops = json::array();
+  int64_t seq = 1;
+  for (auto [type, id, st] : std::vector<std::tuple<std::string, std::string, std::string>>{
+           {"tracklist", "tracklist", tl}, {"track", kC, "TRACK C host\n"}}) {
+    ops.push_back({{"op_id", "o" + std::to_string(seq)}, {"seq", seq++}, {"kind", "create"},
+                   {"object_type", type}, {"object_id", id}, {"before_hash", nullptr},
+                   {"after_hash", Sha256Hex(st)}, {"after_state", st}});
+  }
+  f.Server({{"type", "op.broadcast"}, {"v", 1}, {"tx_id", "pub"}, {"author", "host"}, {"ops", ops}});
+  f.Tick();
+  CHECK(f.engine.GetPhase() == SyncEngine::Phase::Ready);
+  CHECK(f.project.tracks.size() == 1);
+  CHECK(f.project.State(kC) == "TRACK C host\n");
+}
+
+TEST_CASE("sync: remote changes are applied and not sent back") {
+  Fixture f;
+  f.PublishedHost();
+  const int appliesBefore = f.project.applies;
+  f.Broadcast(7, "track", kB, "edit", "TRACK B v1\n", "TRACK B remote\n");
+  f.Tick();
+  CHECK(f.project.State(kB) == "TRACK B remote\n");
+  CHECK(f.project.applies == appliesBefore + 1);
+  f.Tick();
+  f.Tick();
+  CHECK(f.t.Take("lock.request").empty());
+  CHECK(f.t.Take("op.submit").empty());
+  CHECK(f.engine.Seq() == 7);
+  // The same op again (e.g. also in a sync answer) is ignored.
+  f.Broadcast(7, "track", kB, "edit", "TRACK B v1\n", "TRACK B stale\n");
+  f.Tick();
+  CHECK(f.project.State(kB) == "TRACK B remote\n");
+}
+
+TEST_CASE("sync: editing a track someone else holds is undone") {
+  Fixture f;
+  f.PublishedHost();
+  f.Server({{"type", "lock.changed"}, {"v", 1}, {"changes", json::array({{{"object", TrackRef(kB)}, {"holder", "other"}}})}});
+  f.project.Edit(kB, "TRACK B my unauthorized edit\n");
+  f.Tick();
+  f.Tick();
+  CHECK(f.project.State(kB) == "TRACK B v1\n");
+  CHECK(f.t.Take("op.submit").empty());
+  CHECK(f.t.Take("lock.request").empty());
+  bool told = false;
+  for (const auto& n : f.client.Notices())
+    if (n.text.find("Undid your change") != std::string::npos && n.text.find("Other") != std::string::npos)
+      told = true;
+  CHECK(told);
+}
+
+TEST_CASE("sync: moving an item onto a held track undoes both sides") {
+  Fixture f;
+  f.project.tracks = {{kA, 0, "TRACK A\nIGUID {item1}\n"}, {kB, 0, "TRACK B\n"}};
+  f.PublishedHost();
+  f.Server({{"type", "lock.changed"}, {"v", 1}, {"changes", json::array({{{"object", TrackRef(kB)}, {"holder", "other"}}})}});
+  f.project.tracks[0].state = "TRACK A\n";
+  f.project.tracks[1].state = "TRACK B\nIGUID {item1}\n";
+  f.project.count++;
+  f.Tick();
+  f.Tick();
+  CHECK(f.project.State(kA) == "TRACK A\nIGUID {item1}\n");
+  CHECK(f.project.State(kB) == "TRACK B\n");
+  CHECK(f.t.Take("op.submit").empty());
+}
+
+TEST_CASE("sync: a new track is created together with the tracklist") {
+  Fixture f;
+  f.PublishedHost();
+  f.project.AddTrack(kC, "TRACK C new\n");
+  f.Tick();
+  f.Tick();
+  f.GrantLocks();
+  f.Tick();
+  auto sub = f.AckSubmit(7);
+  CHECK(sub["ops"].size() == 2);
+  CHECK(f.OpFor(sub, "track", kC)["kind"] == "create");
+  CHECK(f.OpFor(sub, "tracklist", "tracklist")["kind"] == "edit");
+}
+
+TEST_CASE("sync: a rejected transaction is undone locally") {
+  Fixture f;
+  f.PublishedHost();
+  f.project.RemoveTrack(kB);
+  f.Tick();
+  f.Tick();
+  f.GrantLocks();
+  f.Tick();
+  auto subs = f.t.Take("op.submit");
+  CHECK(subs.size() == 1);
+  CHECK(f.OpFor(subs[0], "track", kB)["kind"] == "delete");
+  f.Server({{"type", "op.reject"}, {"id", subs[0]["id"]}, {"v", 1}, {"tx_id", subs[0]["tx_id"]},
+            {"reason", "lock"}, {"conflicts", json::array({{{"object", TrackRef(kB)}, {"holder", "other"}}})}});
+  f.Tick();
+  CHECK(f.project.tracks.size() == 2);
+  CHECK(f.project.State(kB) == "TRACK B v1\n");
+}
+
+TEST_CASE("sync: reconnect catches up with sync.ops and treats our committed tx as acked") {
+  Fixture f;
+  f.PublishedHost();
+  f.project.Edit(kA, "TRACK A offline-ish\n");
+  f.Tick();
+  f.Tick();
+  f.GrantLocks();
+  f.Tick();
+  auto sub = f.t.Take("op.submit").at(0);
+  // The connection drops before the ack arrives; the server did commit it.
+  f.client.OnClosed("network");
+  CHECK(f.engine.GetPhase() == SyncEngine::Phase::Offline);
+  f.Tick(2);
+  f.client.OnOpen();
+  auto hello = f.t.Take("hello").at(0);
+  f.Server({{"type", "welcome"}, {"id", hello["id"]}, {"v", 1}, {"user_id", "me"}, {"token", "tok"}, {"seq", 8},
+            {"users", json::array()}, {"locks", json::array()}});
+  auto req = f.t.Take("sync.since").at(0);
+  CHECK(req["last_seq"] == 6);
+  json mine = sub["ops"][0];
+  mine["seq"] = 7;
+  mine.erase("after_state");
+  json theirs{{"op_id", "x"}, {"seq", 8}, {"kind", "edit"}, {"object_type", "track"}, {"object_id", kB},
+              {"before_hash", Sha256Hex("TRACK B v1\n")}, {"after_hash", Sha256Hex("TRACK B v9\n")}};
+  f.Server({{"type", "sync.ops"}, {"id", req["id"]}, {"v", 1}, {"seq", 8},
+            {"transactions", json::array({{{"tx_id", sub["tx_id"]}, {"author", "me"}, {"ops", json::array({mine})}},
+                                          {{"tx_id", "t8"}, {"author", "other"}, {"ops", json::array({theirs})}}})}});
+  f.Tick();
+  CHECK(f.blobs.fetches.size() == 1);
+  f.engine.OnBlobFetched(Sha256Hex("TRACK B v9\n"), std::string("TRACK B v9\n"));
+  f.Tick();
+  CHECK(f.engine.GetPhase() == SyncEngine::Phase::Ready);
+  CHECK(f.project.State(kB) == "TRACK B v9\n");
+  CHECK(f.project.State(kA) == "TRACK A offline-ish\n");
+  CHECK(f.engine.Seq() == 8);
+  f.Tick();
+  f.Tick();
+  CHECK(f.t.Take("op.submit").empty());
+}
+
+TEST_CASE("sync: states that are not valid UTF-8 are uploaded, not sent inline") {
+  Fixture f;
+  f.PublishedHost();
+  const std::string latin1 = "TRACK A\nFILE \"C:\\Gr\xfc\xdf" "e.wav\"\n";
+  f.project.Edit(kA, latin1);
+  f.Tick();
+  f.Tick();
+  CHECK(f.blobs.stores.size() == 1);
+  CHECK(f.t.Take("op.submit").empty());  // waits for the upload
+  f.engine.OnBlobStored(Sha256Hex(latin1), true);
+  auto sub = f.AckSubmit(7);
+  CHECK(sub["ops"].size() == 1);
+  CHECK(!sub["ops"][0].contains("after_state"));
+  CHECK(sub["ops"][0]["after_hash"] == Sha256Hex(latin1));
+}

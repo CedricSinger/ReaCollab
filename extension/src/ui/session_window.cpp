@@ -114,6 +114,10 @@ void SessionWindow::DrawConnectForm() {
   ImGui::InputText(ctx_, "Password", password_.data(), static_cast<int>(password_.size()),
                    ImGui::InputTextFlags_Password);
   ImGui::Checkbox(ctx_, "Create session (I am the host)", &create_);
+  ImGui::TextWrapped(ctx_, create_ ? "If the session is new, the open project becomes its content. If it "
+                                     "exists already, joining replaces the open project with it."
+                                   : "Joining replaces the tracks, tempo map and markers of the open project "
+                                     "with the session's. Open a new project tab first.");
   ImGui::Spacing(ctx_);
   if (ImGui::Button(ctx_, "Connect")) {
     plugin::Settings s;
@@ -134,6 +138,11 @@ void SessionWindow::DrawSession() {
   if (ImGui::Button(ctx_, "Disconnect")) {
     app_.Disconnect();
     return;
+  }
+  const std::string sync = app_.Sync().StatusText();
+  if (!sync.empty()) {
+    ImGui::SameLine(ctx_);
+    ImGui::TextDisabled(ctx_, sync.c_str());
   }
 
   ImGui::SeparatorText(ctx_, "People");
@@ -187,8 +196,10 @@ void SessionWindow::DrawSession() {
     const size_t first = notices.size() > 5 ? notices.size() - 5 : 0;
     for (size_t i = notices.size(); i-- > first;) {
       const auto& n = notices[i];
-      const std::string text =
-          n.object.type == "track" ? "Track " + app_.TrackName(n.object.id) + ": " + n.text : n.text;
+      // Lock notices name the holder and need the track; sync notices are complete sentences.
+      const std::string text = n.object.type == "track" && !n.holderName.empty()
+                                   ? "Track " + app_.TrackName(n.object.id) + ": " + n.text
+                                   : n.text;
       ImGui::TextWrapped(ctx_, text.c_str());
     }
   }

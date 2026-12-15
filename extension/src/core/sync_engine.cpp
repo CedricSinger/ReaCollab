@@ -1,0 +1,639 @@
+#include "core/sync_engine.h"
+
+#include <algorithm>
+
+#include "core/chunk.h"
+#include "core/project_state.h"
+#include "core/sha256.h"
+
+namespace reacollab {
+
+using proto::ObjectRef;
+
+namespace {
+
+const ObjectRef kTrackList{"tracklist", "tracklist"};
+
+bool IsTrack(const ObjectRef& o) { return o.type == "track"; }
+
+std::optional<std::string> HashOf(const std::map<std::string, LocalObject>& m, const std::string& key) {
+  auto it = m.find(key);
+  if (it == m.end()) return std::nullopt;
+  return Sha256Hex(it->second.state);
+}
+
+template <typename T>
+bool Intersects(const std::set<T>& a, const std::set<T>& b) {
+  for (const auto& x : a)
+    if (b.count(x)) return true;
+  return false;
+}
+
+}  // namespace
+
+const char* ToString(SyncEngine::Phase p) {
+  switch (p) {
+    case SyncEngine::Phase::Offline: return "offline";
+    case SyncEngine::Phase::Syncing: return "syncing";
+    case SyncEngine::Phase::WaitingForHost: return "waiting_for_host";
+    case SyncEngine::Phase::Ready: return "ready";
+  }
+  return "?";
+}
+
+SyncEngine::SyncEngine(SessionClient& client, Project& project, BlobTransfer& blobs, Clock clock)
+    : SyncEngine(client, project, blobs, std::move(clock), Timing{}) {}
+
+SyncEngine::SyncEngine(SessionClient& client, Project& project, BlobTransfer& blobs, Clock clock,
+                       Timing timing)
+    : client_(client), project_(project), blobs_(blobs), clock_(std::move(clock)), timing_(timing) {}
+
+// ---------------------------------------------------------------------------
+// Session lifecycle
+// ---------------------------------------------------------------------------
+
+void SyncEngine::Reset() {
+  objs_.clear();
+  seq_ = -1;
+  incoming_.clear();
+  held_.clear();
+  fetched_.clear();
+  retryFetch_.clear();
+  outgoing_.reset();
+  outgoingFromEarlierConnection_ = false;
+  lockWait_.clear();
+  syncRequestId_.clear();
+  syncAnswered_ = false;
+  strictNext_ = false;
+  dirty_ = true;
+  lastChange_ = -1e9;
+  lastScan_ = -1e9;
+  holdUntil_ = 0;
+  lastCount_ = -1;
+}
+
+void SyncEngine::OnSessionStarted() {
+  const std::string key = client_.SessionKey();
+  if (key != sessionKey_) {
+    Reset();
+    sessionKey_ = key;
+  }
+  StartSync();
+}
+
+void SyncEngine::StartSync() {
+  phase_ = Phase::Syncing;
+  incoming_.clear();
+  held_.clear();
+  lockWait_.clear();
+  syncAnswered_ = false;
+  if (outgoing_) outgoingFromEarlierConnection_ = true;
+  syncRequestId_ = client_.NextRequestId();
+  client_.SendText(proto::MakeSyncSince(syncRequestId_, seq_));
+}
+
+void SyncEngine::OnConnectionLost() {
+  phase_ = Phase::Offline;
+  lockWait_.clear();
+}
+
+void SyncEngine::OnSessionEnded() {
+  Reset();
+  sessionKey_.clear();
+  phase_ = Phase::Offline;
+}
+
+void SyncEngine::OnSessionMessage(const proto::Incoming& in) {
+  try {
+    if (in.type == "sync.snapshot" || in.type == "sync.ops") {
+      if (in.id == syncRequestId_ && !syncAnswered_) HandleSyncResponse(in);
+    } else if (in.type == "op.broadcast") {
+      Incoming x{proto::ParseTransaction(in.body)};
+      if (syncAnswered_) incoming_.push_back(std::move(x));
+      else held_.push_back(std::move(x));
+    } else if (outgoing_ && outgoing_->sent && in.id == outgoing_->requestId) {
+      if (in.type == "op.ack") {
+        HandleAck(proto::ParseOpAck(in.body));
+      } else if (in.type == "op.reject") {
+        HandleReject(proto::ParseOpReject(in.body));
+      } else if (in.type == "error") {  // e.g. the commit failed on the server: try again later
+        outgoing_.reset();
+        dirty_ = true;
+        holdUntil_ = clock_() + timing_.retryDelay;
+      }
+    }
+  } catch (const nlohmann::json::exception&) {
+    // Malformed message: ignore.
+  }
+}
+
+void SyncEngine::HandleSyncResponse(const proto::Incoming& in) {
+  syncAnswered_ = true;
+  if (in.type == "sync.snapshot") {
+    const auto s = proto::ParseSnapshot(in.body);
+    if (s.objects.empty()) {
+      // The session has no project yet: nothing to apply. The host publishes its project
+      // (Detect sees every local object as new); others wait for it.
+      seq_ = s.seq;
+    } else {
+      Incoming x;
+      x.snapshot = true;
+      x.seq = s.seq;
+      for (const auto& o : s.objects) {
+        proto::Op op;
+        op.kind = "edit";
+        op.object = o.object;
+        op.afterHash = o.hash;
+        op.seq = o.seq;
+        x.tx.ops.push_back(std::move(op));
+      }
+      incoming_.push_back(std::move(x));
+    }
+  } else {
+    for (auto& tx : proto::ParseSyncOps(in.body).transactions) incoming_.push_back(Incoming{std::move(tx)});
+  }
+  for (auto& h : held_) incoming_.push_back(std::move(h));
+  held_.clear();
+}
+
+void SyncEngine::OnLocksChanged() {
+  if (lockWait_.empty()) return;
+  for (auto it = lockWait_.begin(); it != lockWait_.end();)
+    it = client_.IsLockPending(it->second) ? std::next(it) : lockWait_.erase(it);
+  if (lockWait_.empty()) {
+    dirty_ = true;
+    lastChange_ = -1e9;  // re-check right away
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Tick
+// ---------------------------------------------------------------------------
+
+void SyncEngine::Tick() {
+  if (phase_ == Phase::Offline) return;
+  const double now = clock_();
+
+  if (!incoming_.empty()) ProcessIncoming();
+
+  if (phase_ == Phase::Syncing && syncAnswered_ && incoming_.empty()) {
+    if (outgoing_ && outgoingFromEarlierConnection_) {
+      // Not in the missed transactions, so the server never committed it: detect again.
+      outgoing_.reset();
+      dirty_ = true;
+    }
+    outgoingFromEarlierConnection_ = false;
+    if (ServerHasProject() || client_.IsHost()) {
+      phase_ = Phase::Ready;
+    } else {
+      phase_ = Phase::WaitingForHost;
+      strictNext_ = true;
+    }
+  }
+  if (phase_ == Phase::WaitingForHost && ServerHasProject() && incoming_.empty()) phase_ = Phase::Ready;
+  if (phase_ != Phase::Ready) return;
+
+  const int count = project_.ChangeCount();
+  if (count != lastCount_) {
+    lastCount_ = count;
+    dirty_ = true;
+    lastChange_ = now;
+  }
+  // Not every change bumps the change count (e.g. some API calls without an undo point).
+  if (!dirty_ && now - lastScan_ >= timing_.rescanInterval) dirty_ = true;
+  if (!dirty_ || outgoing_ || !lockWait_.empty() || !incoming_.empty()) return;
+  if (now - lastChange_ < timing_.debounce || now < holdUntil_) return;
+  dirty_ = false;
+  lastScan_ = now;
+  Detect();
+}
+
+// ---------------------------------------------------------------------------
+// Incoming transactions
+// ---------------------------------------------------------------------------
+
+bool SyncEngine::StatesAvailable(Incoming& in) {
+  if (!in.snapshot && outgoing_ && outgoing_->sent && in.tx.txId == outgoing_->txId)
+    return true;  // our own transaction: we have the states
+  if (in.snapshot && !in.prepared) {
+    // States we already have locally need no download.
+    const auto local = project_.ReadAll();
+    for (const auto& op : in.tx.ops) {
+      auto it = local.find(op.object.Key());
+      if (it != local.end() && op.afterHash && Sha256Hex(it->second.state) == *op.afterHash)
+        fetched_[*op.afterHash] = it->second.state;
+    }
+    in.prepared = true;
+  }
+  const double now = clock_();
+  bool ok = true;
+  for (const auto& op : in.tx.ops) {
+    if (!op.afterHash || op.afterState) continue;
+    if (!in.snapshot && op.seq != 0 && op.seq <= seq_) continue;  // already applied
+    const std::string& h = *op.afterHash;
+    if (fetched_.count(h)) continue;
+    if (const ObjInfo* o = FindObj(op.object.Key()); o && o->serverHash == h && o->serverState) {
+      fetched_[h] = *o->serverState;
+      continue;
+    }
+    ok = false;
+    if (fetching_.count(h)) continue;
+    if (auto r = retryFetch_.find(h); r != retryFetch_.end() && now < r->second) continue;
+    fetching_.insert(h);
+    blobs_.Fetch(h);
+  }
+  return ok;
+}
+
+void SyncEngine::OnBlobFetched(const std::string& hash, std::optional<std::string> data) {
+  if (!fetching_.erase(hash)) return;
+  if (data && Sha256Hex(*data) == hash) {
+    fetched_[hash] = std::move(*data);
+    retryFetch_.erase(hash);
+  } else {
+    retryFetch_[hash] = clock_() + timing_.retryDelay;
+  }
+}
+
+void SyncEngine::ProcessIncoming() {
+  size_t n = 0;
+  while (n < incoming_.size() && StatesAvailable(incoming_[n])) ++n;
+  if (n > 0) ApplyIncoming(n);
+}
+
+void SyncEngine::ApplyIncoming(size_t count) {
+  struct Final {
+    ObjectRef ref;
+    std::optional<std::string> hash;
+    std::optional<std::string> state;
+  };
+  std::map<std::string, Final> final;
+  bool strict = strictNext_;
+  bool snapshot = false;
+  int64_t maxSeq = seq_;
+
+  for (size_t i = 0; i < count; ++i) {
+    Incoming& in = incoming_[i];
+    if (in.snapshot) {
+      strict = snapshot = true;
+      final.clear();  // a snapshot replaces whatever came before it
+      maxSeq = std::max(maxSeq, in.seq);
+    } else if (outgoing_ && outgoing_->sent && in.tx.txId == outgoing_->txId) {
+      // Our own transaction, committed while the ack was lost (reconnect).
+      proto::OpAck ack{in.tx.txId, {}};
+      for (const auto& op : in.tx.ops) ack.seqs.push_back(op.seq);
+      HandleAck(ack);
+      for (const auto& op : in.tx.ops) maxSeq = std::max(maxSeq, op.seq);
+      continue;
+    }
+    for (const auto& op : in.tx.ops) {
+      if (!in.snapshot && op.seq != 0 && op.seq <= seq_) continue;
+      Final f{op.object, op.afterHash, std::nullopt};
+      if (op.afterHash) {
+        if (op.afterState) {
+          f.state = *op.afterState;
+        } else if (auto it = fetched_.find(*op.afterHash); it != fetched_.end()) {
+          f.state = it->second;
+        } else {
+          continue;  // cannot happen (StatesAvailable checked it); never apply a guess
+        }
+      }
+      final[op.object.Key()] = std::move(f);
+      maxSeq = std::max(maxSeq, op.seq);
+    }
+  }
+  incoming_.erase(incoming_.begin(), incoming_.begin() + long(count));
+  if (incoming_.empty()) fetched_.clear();
+
+  if (snapshot)  // the server has nothing else
+    for (auto& [key, o] : objs_)
+      if (!final.count(key)) o.serverHash = o.serverState = std::nullopt;
+
+  const auto local = project_.ReadAll();
+  std::vector<Change> changes;
+  for (const auto& [key, f] : final) {
+    ObjInfo& o = Obj(f.ref);
+    o.serverHash = f.hash;
+    o.serverState = f.state;
+    const auto lh = HashOf(local, key);
+    if (!f.state) {
+      if (lh && IsTrack(f.ref)) changes.push_back({f.ref, std::nullopt});
+      else o.localBase = std::nullopt;
+    } else if (lh != f.hash) {
+      changes.push_back({f.ref, f.state});
+    } else {
+      o.localBase = f.hash;
+    }
+  }
+  if (strict)  // joining: local tracks the session does not have go away
+    for (const auto& [key, lo] : local)
+      if (IsTrack(lo.object) && !final.count(key)) changes.push_back({lo.object, std::nullopt});
+
+  ApplyAndRecord(changes, local);
+  seq_ = maxSeq;
+  if (strict && ServerHasProject()) strictNext_ = false;
+}
+
+// Applies changes, then records what the project looks like now. Objects the changes
+// touched get their new local base. Others that changed only as a side effect (e.g. a
+// send removed with its source track) are absorbed too, unless they had unsent local edits.
+void SyncEngine::ApplyAndRecord(std::vector<Change> changes, const std::map<std::string, LocalObject>& before) {
+  if (changes.empty()) return;
+
+  // Tracks the new tracklist lists but that are missing here get their server state.
+  std::set<std::string> inChanges;
+  for (const auto& c : changes) inChanges.insert(c.object.Key());
+  for (size_t i = 0, n = changes.size(); i < n; ++i) {
+    if (!(changes[i].object == kTrackList) || !changes[i].state) continue;
+    if (auto list = state::ParseTrackList(*changes[i].state))
+      for (const auto& e : *list) {
+        const std::string key = ObjectRef::Track(e.guid).Key();
+        if (before.count(key) || inChanges.count(key)) continue;
+        if (const ObjInfo* o = FindObj(key); o && o->serverState) {
+          changes.push_back({o->ref, o->serverState});
+          inChanges.insert(key);
+        }
+      }
+  }
+
+  if (project_.ChangeCount() != lastCount_) dirty_ = true;  // user edits not seen yet
+  project_.Apply(changes);
+  const auto after = project_.ReadAll();
+  lastCount_ = project_.ChangeCount();
+
+  for (const auto& [key, lo] : after) {
+    const std::string h = Sha256Hex(lo.state);
+    ObjInfo& o = Obj(lo.object);
+    auto b = before.find(key);
+    if (inChanges.count(key) || b == before.end()) {
+      o.localBase = h;
+    } else if (o.localBase == Sha256Hex(b->second.state)) {
+      o.localBase = h;  // was clean: a side effect, not a local edit
+    }
+  }
+  for (const auto& c : changes)
+    if (!after.count(c.object.Key())) Obj(c.object).localBase = std::nullopt;
+}
+
+bool SyncEngine::ServerHasProject() const {
+  const ObjInfo* o = FindObj(kTrackList.Key());
+  return o && o->serverHash;
+}
+
+// ---------------------------------------------------------------------------
+// Local changes
+// ---------------------------------------------------------------------------
+
+void SyncEngine::Detect() {
+  const auto local = project_.ReadAll();
+  std::map<std::string, std::optional<std::string>> hashes;
+  std::map<std::string, ObjectRef> refs;
+  for (const auto& [key, lo] : local) {
+    hashes[key] = Sha256Hex(lo.state);
+    refs[key] = lo.object;
+  }
+  for (const auto& [key, o] : objs_)
+    if (!refs.count(key)) {
+      hashes[key] = std::nullopt;
+      refs[key] = o.ref;
+    }
+
+  std::set<std::string> changed;
+  for (const auto& [key, h] : hashes) {
+    const ObjInfo* o = FindObj(key);
+    if (h != (o ? o->localBase : std::nullopt)) changed.insert(key);
+  }
+  if (changed.empty()) return;
+
+  // Who may change what: objects held by someone else are reverted (with everything
+  // tied to them); objects nobody holds are locked first.
+  std::set<std::string> denied, missing;
+  for (const auto& key : changed) {
+    const auto holder = client_.LockHolder(refs[key]);
+    if (holder && *holder != client_.UserId()) denied.insert(key);
+    else if (!holder) missing.insert(key);
+  }
+  if (!denied.empty()) {
+    const auto revert = RevertClosure(denied, changed, local);
+    std::map<std::string, ObjectRef> what;
+    for (const auto& k : revert) what[k] = refs[k];
+    Revert(what, denied, local);
+    for (const auto& k : revert) {
+      changed.erase(k);
+      missing.erase(k);
+    }
+  }
+  if (!missing.empty()) {
+    std::vector<ObjectRef> tracks, globals;
+    for (const auto& key : missing) {
+      const ObjectRef& r = refs[key];
+      lockWait_[key] = r;
+      if (client_.IsLockPending(r)) continue;  // e.g. just selected: wait for that request
+      (IsTrack(r) ? tracks : globals).push_back(r);
+    }
+    if (!tracks.empty()) client_.RequestLocks(tracks, 0, true);
+    if (!globals.empty()) client_.RequestLocks(globals, 2000, true);  // implicit lock (§7)
+    dirty_ = true;
+    return;
+  }
+  if (changed.empty()) return;
+
+  Outgoing out;
+  out.txId = proto::NewUuid();
+  for (const auto& key : changed) {
+    const ObjInfo* o = FindObj(key);
+    const auto serverHash = o ? o->serverHash : std::nullopt;
+    proto::Op op;
+    op.opId = proto::NewUuid();
+    op.object = refs[key];
+    op.beforeHash = serverHash;
+    if (!hashes[key]) {
+      if (!serverHash) {  // created and deleted again before it was ever sent
+        Obj(op.object).localBase = std::nullopt;
+        continue;
+      }
+      op.kind = "delete";
+    } else {
+      op.kind = serverHash ? "edit" : "create";
+      op.afterHash = hashes[key];
+      op.afterState = local.at(key).state;
+    }
+    out.ops.push_back(std::move(op));
+  }
+  if (!out.ops.empty()) Submit(std::move(out));
+}
+
+std::set<std::string> SyncEngine::RevertClosure(std::set<std::string> r, const std::set<std::string>& changed,
+                                                const std::map<std::string, LocalObject>& local) const {
+  // Tracks created or deleted are tied to the tracklist; tracks an item moved between are
+  // tied to each other. Reverting only one side would lose data.
+  std::set<std::string> createdOrDeleted;
+  std::map<std::string, std::pair<std::set<std::string>, std::set<std::string>>> moves;  // added, removed
+  for (const auto& key : changed) {
+    const ObjInfo* o = FindObj(key);
+    auto it = local.find(key);
+    const bool isTrack = it != local.end() ? IsTrack(it->second.object) : (o && IsTrack(o->ref));
+    if (!isTrack) continue;
+    const bool hadBase = o && o->localBase;
+    if ((it != local.end()) != hadBase) createdOrDeleted.insert(key);
+    const auto now = it != local.end() ? chunk::ItemGuids(it->second.state) : std::set<std::string>{};
+    const auto was = o && o->serverState ? chunk::ItemGuids(*o->serverState) : std::set<std::string>{};
+    auto& [added, removed] = moves[key];
+    for (const auto& g : now)
+      if (!was.count(g)) added.insert(g);
+    for (const auto& g : was)
+      if (!now.count(g)) removed.insert(g);
+  }
+
+  const std::string tl = kTrackList.Key();
+  for (bool grew = true; grew;) {
+    grew = false;
+    auto add = [&](const std::string& k) {
+      if (r.insert(k).second) grew = true;
+    };
+    if (r.count(tl))
+      for (const auto& k : createdOrDeleted) add(k);
+    if (changed.count(tl))
+      for (const auto& k : createdOrDeleted)
+        if (r.count(k)) add(tl);
+    for (const auto& [a, am] : moves) {
+      if (!r.count(a)) continue;
+      for (const auto& [b, bm] : moves)
+        if (!r.count(b) && (Intersects(am.first, bm.second) || Intersects(am.second, bm.first))) add(b);
+    }
+  }
+  return r;
+}
+
+void SyncEngine::Revert(const std::map<std::string, ObjectRef>& what, const std::set<std::string>& denied,
+                        const std::map<std::string, LocalObject>& local) {
+  std::vector<Change> changes;
+  std::vector<std::pair<ObjectRef, std::string>> told;  // (object, name) before it changes
+  for (const auto& [key, ref] : what) {
+    const ObjInfo* o = FindObj(key);
+    if (o && o->serverState) changes.push_back({ref, o->serverState});
+    else if (IsTrack(ref)) changes.push_back({ref, std::nullopt});  // never synced: remove
+    else continue;
+    told.emplace_back(ref, project_.DisplayName(ref));
+  }
+  ApplyAndRecord(changes, local);
+
+  std::string holderName;
+  for (const auto& key : denied)
+    if (auto it = what.find(key); it != what.end())
+      if (auto h = client_.LockHolder(it->second)) {
+        holderName = client_.UserName(*h);
+        break;
+      }
+  const std::string why = holderName.empty() ? "someone else is editing it" : holderName + " is editing it";
+  size_t shown = 0;
+  for (const auto& [ref, name] : told) {
+    if (++shown > 3) break;
+    Tell(ref, "Undid your change to " + name + ": " + why);
+  }
+}
+
+bool SyncEngine::SendsInline(const std::string& state) const {
+  return state.size() <= timing_.inlineLimit && proto::IsValidUtf8(state);
+}
+
+void SyncEngine::Submit(Outgoing out) {
+  for (const auto& op : out.ops)
+    if (op.afterState && !SendsInline(*op.afterState) && out.uploads.insert(*op.afterHash).second)
+      blobs_.Store(*op.afterHash, *op.afterState);
+  outgoing_ = std::move(out);
+  if (outgoing_->uploads.empty()) SendOutgoing();
+}
+
+void SyncEngine::SendOutgoing() {
+  std::vector<proto::Op> ops = outgoing_->ops;
+  for (auto& op : ops)
+    if (op.afterState && !SendsInline(*op.afterState)) op.afterState.reset();  // uploaded
+  outgoing_->requestId = client_.NextRequestId();
+  outgoing_->sent = true;
+  client_.SendText(proto::MakeOpSubmit(outgoing_->requestId, outgoing_->txId, ops));
+}
+
+void SyncEngine::OnBlobStored(const std::string& hash, bool ok) {
+  if (!outgoing_ || outgoing_->sent || !outgoing_->uploads.count(hash)) return;
+  if (!ok) {
+    Tell({}, "Uploading a change failed; retrying.");
+    outgoing_.reset();
+    dirty_ = true;
+    holdUntil_ = clock_() + timing_.retryDelay;
+    return;
+  }
+  outgoing_->uploads.erase(hash);
+  if (outgoing_->uploads.empty()) SendOutgoing();
+}
+
+void SyncEngine::HandleAck(const proto::OpAck& ack) {
+  for (const auto& op : outgoing_->ops) {
+    ObjInfo& o = Obj(op.object);
+    o.serverHash = op.afterHash;
+    o.serverState = op.afterHash ? op.afterState : std::nullopt;
+    o.localBase = op.afterHash;
+    client_.KeepLock(op.object);
+  }
+  for (int64_t s : ack.seqs) seq_ = std::max(seq_, s);
+  outgoing_.reset();
+  dirty_ = true;
+}
+
+void SyncEngine::HandleReject(const proto::OpReject& r) {
+  const Outgoing out = std::move(*outgoing_);
+  outgoing_.reset();
+  dirty_ = true;
+  holdUntil_ = clock_() + timing_.retryDelay;
+
+  if (r.reason == "missing_state") return;  // detect and send again
+
+  std::map<std::string, ObjectRef> what;
+  for (const auto& op : out.ops) what[op.object.Key()] = op.object;
+  std::set<std::string> denied;
+  for (const auto& c : r.conflicts) denied.insert(c.object.Key());
+  if (r.reason != "lock" && r.reason != "stale_before_hash")
+    Tell({}, "The server rejected a change (" + r.reason + (r.message.empty() ? "" : ": " + r.message) + ")");
+  Revert(what, denied, project_.ReadAll());
+  if (r.reason == "stale_before_hash") StartSync();  // we missed something: catch up
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+SyncEngine::ObjInfo& SyncEngine::Obj(const ObjectRef& ref) {
+  ObjInfo& o = objs_[ref.Key()];
+  o.ref = ref;
+  return o;
+}
+
+const SyncEngine::ObjInfo* SyncEngine::FindObj(const std::string& key) const {
+  auto it = objs_.find(key);
+  return it == objs_.end() ? nullptr : &it->second;
+}
+
+void SyncEngine::Tell(const ObjectRef& o, const std::string& text) {
+  client_.AddNotice(reacollab::Notice{clock_(), o, {}, text});
+}
+
+size_t SyncEngine::PendingIncoming() const { return incoming_.size() + held_.size(); }
+
+bool SyncEngine::Busy() const { return outgoing_.has_value() || !lockWait_.empty(); }
+
+std::string SyncEngine::StatusText() const {
+  switch (phase_) {
+    case Phase::Offline: return {};
+    case Phase::Syncing:
+      return fetching_.empty() ? "Syncing with the server…"
+                               : "Syncing with the server (" + std::to_string(fetching_.size()) + " downloads)…";
+    case Phase::WaitingForHost: return "Waiting for the host to share the project…";
+    case Phase::Ready:
+      if (!incoming_.empty()) return "Applying changes…";
+      if (Busy()) return "Sending changes…";
+      return "In sync";
+  }
+  return {};
+}
+
+}  // namespace reacollab

@@ -4,8 +4,12 @@ add_executable(reacollab_tests
   test_main.cpp
   test_version.cpp
   test_session_client.cpp
+  test_chunk.cpp
+  test_sync_engine.cpp
 )
 target_link_libraries(reacollab_tests PRIVATE reacollab_core)
+target_compile_definitions(reacollab_tests PRIVATE
+  REACOLLAB_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 if(MSVC)
   target_compile_options(reacollab_tests PRIVATE /utf-8)
 endif()

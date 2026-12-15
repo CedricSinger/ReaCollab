@@ -1,0 +1,177 @@
+#pragma once
+
+// Object sync (ARCHITECTURE.md §5, §6, §7): detects local changes, turns them into
+// transactions, applies other users' transactions, and reverts changes to objects
+// someone else holds. Independent of REAPER: the project is accessed through
+// `Project`, blobs through `BlobTransfer`. Everything runs on one thread.
+//
+// Per object the engine remembers the server's version (hash and text) and
+// `localBase`: the hash of the local state that corresponds to it. A local state is
+// a change when its hash differs from localBase. After applying a remote state the
+// engine reads the object back, because REAPER does not always return exactly the
+// chunk it was given.
+
+#include <deque>
+#include <functional>
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "core/protocol.h"
+#include "core/session_client.h"
+
+namespace reacollab {
+
+struct LocalObject {
+  proto::ObjectRef object;
+  std::string state;  // normalized
+};
+
+struct Change {
+  proto::ObjectRef object;
+  std::optional<std::string> state;  // nullopt: delete (tracks only)
+};
+
+// The local project, accessed on the main thread.
+class Project {
+ public:
+  virtual ~Project() = default;
+  virtual int ChangeCount() = 0;
+  // Normalized states of all local objects (tracklist, master, tempo, markers, every
+  // track), keyed by ObjectRef::Key().
+  virtual std::map<std::string, LocalObject> ReadAll() = 0;
+  // Applies the changes at once. A tracklist change is applied first: listed tracks are
+  // created (empty) when missing and put in that order; local tracks it does not list are
+  // kept after the listed ones. Deleting a track needs an explicit change.
+  virtual void Apply(const std::vector<Change>& changes) = 0;
+  // Human-readable name, e.g. `track 2 "Bass"`.
+  virtual std::string DisplayName(const proto::ObjectRef& o) = 0;
+};
+
+// HTTP blob access. Results come back through SyncEngine::OnBlobFetched / OnBlobStored.
+class BlobTransfer {
+ public:
+  virtual ~BlobTransfer() = default;
+  virtual void Fetch(const std::string& hash) = 0;
+  virtual void Store(const std::string& hash, const std::string& data) = 0;
+};
+
+class SyncEngine : public SessionListener {
+ public:
+  using Clock = std::function<double()>;
+
+  enum class Phase {
+    Offline,         // not connected
+    Syncing,         // catching up with the server
+    WaitingForHost,  // the session has no project yet and we are not the host
+    Ready,
+  };
+
+  struct Timing {
+    double debounce = 0.15;     // wait this long after the last local change
+    double retryDelay = 2;      // failed blob transfers
+    double rescanInterval = 3;  // full check even without a change count increment
+    size_t inlineLimit = 16u << 20;  // larger states are uploaded before the submit
+  };
+
+  SyncEngine(SessionClient& client, Project& project, BlobTransfer& blobs, Clock clock);
+  SyncEngine(SessionClient& client, Project& project, BlobTransfer& blobs, Clock clock, Timing timing);
+
+  void Tick();
+  void OnBlobFetched(const std::string& hash, std::optional<std::string> data);
+  void OnBlobStored(const std::string& hash, bool ok);
+
+  Phase GetPhase() const { return phase_; }
+  int64_t Seq() const { return seq_; }
+  size_t PendingIncoming() const;
+  bool Busy() const;  // something is on its way to the server
+  std::string StatusText() const;
+
+  // SessionListener
+  void OnSessionStarted() override;
+  void OnConnectionLost() override;
+  void OnSessionEnded() override;
+  void OnSessionMessage(const proto::Incoming& in) override;
+  void OnLocksChanged() override;
+
+ private:
+  struct ObjInfo {
+    proto::ObjectRef ref;
+    std::optional<std::string> serverHash;
+    std::optional<std::string> serverState;
+    std::optional<std::string> localBase;
+  };
+
+  struct Incoming {
+    proto::Transaction tx;
+    bool snapshot = false;  // replaces everything: objects not listed do not exist
+    int64_t seq = 0;        // snapshot: the server's seq
+    bool prepared = false;  // snapshot: local states matched against the hashes
+  };
+
+  struct Outgoing {
+    std::string txId;
+    std::string requestId;
+    std::vector<proto::Op> ops;  // afterState always set (for our records)
+    std::set<std::string> uploads;  // hashes still being uploaded
+    bool sent = false;
+  };
+
+  void Reset();
+  void StartSync();
+  void HandleSyncResponse(const proto::Incoming& in);
+  void HandleAck(const proto::OpAck& ack);
+  void HandleReject(const proto::OpReject& r);
+
+  void ProcessIncoming();
+  bool StatesAvailable(Incoming& in);
+  void ApplyIncoming(size_t count);
+  void Detect();
+  void Revert(const std::map<std::string, proto::ObjectRef>& what, const std::set<std::string>& denied,
+              const std::map<std::string, LocalObject>& local);
+  std::set<std::string> RevertClosure(std::set<std::string> start, const std::set<std::string>& changed,
+                                      const std::map<std::string, LocalObject>& local) const;
+  void Submit(Outgoing out);
+  void SendOutgoing();
+  bool SendsInline(const std::string& state) const;
+  void ApplyAndRecord(std::vector<Change> changes, const std::map<std::string, LocalObject>& before);
+  bool ServerHasProject() const;
+  ObjInfo& Obj(const proto::ObjectRef& ref);
+  const ObjInfo* FindObj(const std::string& key) const;
+  void Tell(const proto::ObjectRef& o, const std::string& text);
+
+  SessionClient& client_;
+  Project& project_;
+  BlobTransfer& blobs_;
+  Clock clock_;
+  Timing timing_;
+
+  Phase phase_ = Phase::Offline;
+  std::string sessionKey_;
+  int64_t seq_ = -1;  // last applied server seq; -1 = nothing yet
+  std::map<std::string, ObjInfo> objs_;
+
+  std::string syncRequestId_;
+  bool syncAnswered_ = false;
+  bool strictNext_ = false;  // next applied transaction replaces the project (first join)
+  std::deque<Incoming> incoming_;
+  std::vector<Incoming> held_;  // broadcasts that arrived before the sync answer
+  std::map<std::string, std::string> fetched_;  // hash -> state, until applied
+  std::set<std::string> fetching_;
+  std::map<std::string, double> retryFetch_;  // hash -> time
+
+  std::optional<Outgoing> outgoing_;
+  bool outgoingFromEarlierConnection_ = false;
+  std::map<std::string, proto::ObjectRef> lockWait_;  // locks we wait for
+  bool dirty_ = true;
+  double lastChange_ = -1e9;
+  double lastScan_ = -1e9;
+  double holdUntil_ = 0;  // back off after failures
+  int lastCount_ = -1;
+};
+
+const char* ToString(SyncEngine::Phase p);
+
+}  // namespace reacollab

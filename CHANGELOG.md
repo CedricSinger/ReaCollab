@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### M3 – Object sync
+- Tracks (items, takes, FX and their parameters, envelopes, sends, volume/pan, …), the master track, the track list (order, folders, adding/removing tracks), the tempo map and markers/regions sync between all participants.
+- Change detection on REAPER's main thread: project change count plus a full check every 3 s, 150 ms debounce, one transaction per detection. Track chunks are normalized (UI-only and machine-specific fields removed, send sources stored as GUIDs instead of indices); the field list was measured in REAPER 7.39 and is covered by fixture tests.
+- Locks: changing a track nobody holds takes an implicit lock; global objects use 2 s TTL locks. Changes to objects someone else holds are reverted with a notice, together with what is tied to them (moved items, created/deleted tracks and the track list).
+- Joining: a session with content replaces the open project; an empty session takes the host's project; other participants wait for the host. Reconnects catch up via `sync.since` (missed transactions or a snapshot); a transaction whose ack was lost is recognized.
+- Blob client (HTTP `GET`/`PUT /blobs`) for snapshot states, large states (> 16 MiB) and states that are not valid UTF-8.
+- Session window shows the sync state ("In sync", "Syncing…", "Waiting for the host…"); `ReaCollab_GetStatus` reports it under `sync`.
+- Tests: SHA-256, chunk normalization with real REAPER chunks, state formats, sync engine scenarios with a fake project (publish, join, remote edits, reverts, item moves, rejects, reconnect); the network test runs two sync engines against the real server (join, edits, revert, add/delete tracks, uploaded big state, reconnect).
+- Verified with two REAPER 7.39 instances: join, volume/pan, FX parameter, item move, envelope point, marker, tempo marker, new/deleted track, reorder, rename, new send and FX all end up identical; an edit of a track the other person holds is undone.
+- Not yet: media files (audio items must exist at the same path everywhere, M5), deferring changes during playback (M4), the project's base time signature.
+
 ### M2 – Client connect, presence, locks
 - Extension connects to the server over WebSocket (IXWebSocket on its own network thread, no TLS yet; messages are handled on REAPER's main thread). Reconnects with backoff (1–30 s), reuses the session token, and falls back to the password if the token expired.
 - Session window (ReaImGui): connect form (server, session, name, password, create session), disconnect, list of people with color and online state, track list with "being edited by", notices. Without ReaImGui the action explains how to install it.

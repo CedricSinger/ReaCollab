@@ -110,6 +110,12 @@ Every synced object has a stable ID and a **state** (normalized text) whose SHA-
 | `project` | fixed `project` | selected project settings (sample rate, timebase, etc.) | Global, rarely changed |
 | `media` | SHA-256 | file content | Not locked; immutable blobs |
 
+State formats of the global objects *(M3)* (text, one record per line, numbers as `%.12g`):
+- `tracklist`: `TRACKLIST 1`, then `T <guid> <folder depth>` per track (`I_FOLDERDEPTH`).
+- `tempo`: `TEMPO 1`, `BPM <project tempo>`, then `M <time> <bpm> <num> <denom> <linear>` per tempo/time signature marker. The project's base time signature (without markers) has no setter in the API and is not synced.
+- `markers`: `MARKERS 1`, then `M|R <number> <pos> <end> <color> <name>` per marker/region.
+- `master`: the master track chunk, normalized like a track.
+
 ### 5.2 Chunk normalization (critical)
 Raw chunks contain machine-specific and UI-only data. `ChunkNormalizer` must, on **send**:
 - Strip/neutralize UI-only fields that would cause noise diffs (selection state, etc.). Build the list empirically by diffing chunks before/after pure UI actions.
@@ -119,6 +125,13 @@ Raw chunks contain machine-specific and UI-only data. `ChunkNormalizer` must, on
 And on **apply**: reverse those rewrites for the local machine.
 
 Write unit tests with real sample chunks (store under `extension/tests/fixtures/`).
+
+*(M3)* Fields found by diffing chunks before/after UI actions in REAPER 7.39 (fixtures in `extension/tests/fixtures/`):
+- Removed, local value kept on apply (track level): `SEL`, `TRACKHEIGHT` (height, also changes with envelope selection), `BUSCOMP` (folder collapsed), `ISBUS` (folder structure lives in `tracklist`), and the machine-specific `REC` (arm, input), `HWOUT`, `MIDIOUT`. For the master also `TRACKID` (differs per project).
+- Removed, not restored: `WNDRECT`, `SHOW`, `LASTSEL`, `DOCKED`, `FLOAT`, `FLOATPOS` in FX chains; `SEL` in items; `LANEHEIGHT` in envelopes; the selection flag of envelope points (`PT`, 6th field) is cleared and trailing default fields dropped.
+- Known noise: some plugins change their own state when their window opens (ReaEQ does). It syncs as a normal edit of the track.
+- `GetTrackStateChunk`→`SetTrackStateChunk`→`GetTrackStateChunk` does not always return the same text (plugins re-serialize their state). The client therefore keeps, per object, the hash of the local state read back after applying (`localBase`) and compares against that, not against the server's hash.
+- Media paths are **not** rewritten yet (needs media sync, M5): audio files must exist at the same path on every machine.
 
 ### 5.3 Operations
 An **op** is a state-based change of one object. State-based (full snapshot of the object after the change) keeps ops idempotent and simple.
@@ -158,6 +171,13 @@ An **op** is a state-based change of one object. State-based (full snapshot of t
 
 Known noise source: some plugins change their state blob without user interaction (e.g. on GUI open). Mitigation: scanning only locked objects + debounce; add an ignore-list later if needed.
 
+*(M3)* Implementation notes (`core/sync_engine`):
+- Step 2 scans **all** tracks, not only locked ones: editing a track without selecting it (e.g. a fader in the mixer) is common. A change on a track nobody holds takes an implicit lock (released after the grace period like a deselected track); a change on a track someone else holds is reverted (step 5). A full scan also runs every 3 s, because not every change bumps the change count (e.g. some API calls without an undo point).
+- Reverting includes what is tied to the denied object: the `tracklist` and tracks created/deleted with it, and both tracks an item moved between (matched by item GUID). Reverting only one side would lose data.
+- States are sent inline in `op.submit` unless they exceed 16 MiB or are not valid UTF-8 (JSON strings must be); those are uploaded with `PUT /blobs` first.
+- Joining: the client sends `sync.since -1`. If the session has content, the snapshot **replaces** the open project (local tracks the session does not have are deleted). If the session is empty, the host's project becomes its content (every local object is sent as `create`), and other clients wait until the host's first transaction arrives, then take it the same way. Until media sync (M5) a joiner should open a new project tab first.
+- Remote states are applied immediately, also during playback (deferral is M4).
+
 ---
 
 ## 7. Locking
@@ -171,7 +191,7 @@ Known noise source: some plugins change their state blob without user interactio
 - Disconnect: heartbeat every 5 s; server releases all locks of a client after 15 s without heartbeat.
 - Implicit locks are requested with `ttl_ms` (2000); the server expires them unless a commit on the object renews them. Multi-object locks (item moves) use `atomic: true`. *(M1)*
 - The selection is read on the main thread from the timer: on every CSurf notification (`OnTrackSelection`, `SetSurfaceSelected`, `SetTrackListChange`) and additionally polled every 250 ms, because not every selection change reaches the CSurf. A track that is selected but locked by someone else gets a notice ("locked by …"); if its lock is freed while it is still selected, the client requests it automatically. Re-selecting a track within the grace period cancels the pending release. *(M2)*
-- ReaCollab does not block editing of foreign-locked tracks in M2; it only shows the lock. Reverting such edits needs the op pipeline (M3/M4). *(M2)*
+- ReaCollab does not block editing of foreign-locked tracks; since M3 such edits are reverted right after they are detected (with a notice), see §6. *(M2, M3)*
 
 ### UI feedback
 Lock state is shown in the ReaImGui panel (list of tracks with owner name/color). Do **not** encode locks into track names or colors, since that would change the chunk and get synced.
@@ -326,6 +346,8 @@ reacollab/
 ├─ reapack/index.xml
 └─ .github/workflows/{extension.yml,server.yml,release.yml}
 ```
+
+*(M2/M3)* Actual layout of `extension/src/`: REAPER-independent logic that is unit-tested lives in `core/` (protocol types, `SessionClient`, `SyncEngine`, chunk normalizer, state formats, SHA-256); `net/` holds the IXWebSocket transport and the HTTP blob client; `plugin/` is the REAPER glue (`App`, control surface, `ReaperProject` implementing the engine's `Project` interface, script API); `ui/` the ReaImGui window.
 
 ### Threading model (extension)
 - **Net thread:** owns WebSocket/HTTP; never calls REAPER API.

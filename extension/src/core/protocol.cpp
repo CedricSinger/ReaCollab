@@ -1,5 +1,8 @@
 #include "core/protocol.h"
 
+#include <cstdio>
+#include <random>
+
 namespace reacollab::proto {
 
 namespace {
@@ -48,6 +51,26 @@ std::vector<T> ListFrom(const json& j, const char* key, F f) {
   if (auto it = j.find(key); it != j.end() && it->is_array())
     for (const auto& e : *it) out.push_back(f(e));
   return out;
+}
+
+std::optional<std::string> OptStr(const json& j, const char* key) {
+  auto it = j.find(key);
+  if (it == j.end() || !it->is_string()) return std::nullopt;
+  return it->get<std::string>();
+}
+
+json OptJson(const std::optional<std::string>& s) { return s ? json(*s) : json(nullptr); }
+
+Op OpFrom(const json& j) {
+  Op op;
+  op.opId = Str(j, "op_id");
+  op.kind = Str(j, "kind");
+  op.object = ObjectRef{Str(j, "object_type"), Str(j, "object_id")};
+  op.beforeHash = OptStr(j, "before_hash");
+  op.afterHash = OptStr(j, "after_hash");
+  op.afterState = OptStr(j, "after_state");
+  op.seq = j.value("seq", int64_t{0});
+  return op;
 }
 
 json RefsJson(const std::vector<ObjectRef>& objs) {
@@ -109,6 +132,27 @@ std::string MakePresence(const Presence& p) {
   return j.dump();
 }
 
+std::string MakeOpSubmit(const std::string& id, const std::string& txId, const std::vector<Op>& ops) {
+  json j = Envelope("op.submit", id);
+  j["tx_id"] = txId;
+  json arr = json::array();
+  for (const auto& op : ops) {
+    json o{{"op_id", op.opId},           {"kind", op.kind},
+           {"object_type", op.object.type}, {"object_id", op.object.id},
+           {"before_hash", OptJson(op.beforeHash)}, {"after_hash", OptJson(op.afterHash)}};
+    if (op.afterState) o["after_state"] = *op.afterState;
+    arr.push_back(std::move(o));
+  }
+  j["ops"] = std::move(arr);
+  return j.dump();
+}
+
+std::string MakeSyncSince(const std::string& id, int64_t lastSeq) {
+  json j = Envelope("sync.since", id);
+  j["last_seq"] = lastSeq;
+  return j.dump();
+}
+
 Welcome ParseWelcome(const json& j) {
   Welcome w;
   w.session = Str(j, "session");
@@ -134,5 +178,98 @@ std::pair<std::string, Presence> ParsePresence(const json& j) {
 }
 
 Error ParseError(const json& j) { return Error{Str(j, "code"), Str(j, "message")}; }
+
+Transaction ParseTransaction(const json& j) {
+  Transaction t;
+  t.txId = Str(j, "tx_id");
+  t.author = Str(j, "author");
+  t.ops = ListFrom<Op>(j, "ops", OpFrom);
+  return t;
+}
+
+OpAck ParseOpAck(const json& j) {
+  OpAck a;
+  a.txId = Str(j, "tx_id");
+  if (auto it = j.find("seqs"); it != j.end() && it->is_array()) a.seqs = it->get<std::vector<int64_t>>();
+  return a;
+}
+
+OpReject ParseOpReject(const json& j) {
+  OpReject r;
+  r.txId = Str(j, "tx_id");
+  r.reason = Str(j, "reason");
+  r.message = Str(j, "message");
+  r.conflicts = ListFrom<Conflict>(j, "conflicts", [](const json& c) {
+    return Conflict{RefFrom(c.at("object")), Str(c, "holder"), OptStr(c, "current_hash")};
+  });
+  if (auto it = j.find("missing"); it != j.end() && it->is_array())
+    r.missing = it->get<std::vector<std::string>>();
+  return r;
+}
+
+Snapshot ParseSnapshot(const json& j) {
+  Snapshot s;
+  s.seq = j.value("seq", int64_t{0});
+  s.objects = ListFrom<SnapshotObject>(j, "objects", [](const json& o) {
+    return SnapshotObject{RefFrom(o.at("object")), Str(o, "hash"), o.value("seq", int64_t{0})};
+  });
+  return s;
+}
+
+SyncOps ParseSyncOps(const json& j) {
+  SyncOps s;
+  s.seq = j.value("seq", int64_t{0});
+  s.transactions = ListFrom<Transaction>(j, "transactions", ParseTransaction);
+  return s;
+}
+
+std::string NewUuid() {
+  static thread_local std::mt19937_64 rng{std::random_device{}() ^
+                                          (uint64_t(std::random_device{}()) << 32)};
+  uint64_t a = rng(), b = rng();
+  a = (a & 0xffffffffffff0fffULL) | 0x0000000000004000ULL;  // version 4
+  b = (b & 0x3fffffffffffffffULL) | 0x8000000000000000ULL;  // variant 10
+  char buf[40];
+  std::snprintf(buf, sizeof buf, "%08x-%04x-%04x-%04x-%012llx", unsigned(a >> 32),
+                unsigned((a >> 16) & 0xffff), unsigned(a & 0xffff), unsigned(b >> 48),
+                (unsigned long long)(b & 0xffffffffffffULL));
+  return buf;
+}
+
+bool IsValidUtf8(std::string_view s) {
+  size_t i = 0;
+  while (i < s.size()) {
+    const auto c = static_cast<unsigned char>(s[i]);
+    size_t n = 0;
+    uint32_t cp = 0;
+    if (c < 0x80) {
+      ++i;
+      continue;
+    } else if ((c & 0xe0) == 0xc0) {
+      n = 1;
+      cp = c & 0x1f;
+    } else if ((c & 0xf0) == 0xe0) {
+      n = 2;
+      cp = c & 0x0f;
+    } else if ((c & 0xf8) == 0xf0) {
+      n = 3;
+      cp = c & 0x07;
+    } else {
+      return false;
+    }
+    if (i + n >= s.size()) return false;  // truncated sequence
+    for (size_t k = 1; k <= n; ++k) {
+      const auto cc = static_cast<unsigned char>(s[i + k]);
+      if ((cc & 0xc0) != 0x80) return false;
+      cp = (cp << 6) | (cc & 0x3f);
+    }
+    // Overlong forms, surrogates and values above U+10FFFF are invalid.
+    if ((n == 1 && cp < 0x80) || (n == 2 && cp < 0x800) || (n == 3 && cp < 0x10000) || cp > 0x10ffff ||
+        (cp >= 0xd800 && cp <= 0xdfff))
+      return false;
+    i += n + 1;
+  }
+  return true;
+}
 
 }  // namespace reacollab::proto
