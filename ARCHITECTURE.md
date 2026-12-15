@@ -78,7 +78,7 @@ The **server is authoritative** for: lock ownership, operation order (sequence n
 | Compression | zstd (chunks, optional in v1) |
 | Zip (plugin packages) | miniz |
 | Build | CMake + CMakePresets |
-| CI | GitHub Actions matrix: win-x64, macos-universal, linux-x64 |
+| CI | GitHub Actions matrix: win-x64, macos-universal, linux-x64 (for now Windows only; Linux and macOS are re-enabled once their builds work, at the latest for M8) |
 | Distribution | ReaPack repository (type `extension`) + GitHub Releases |
 
 ### Server

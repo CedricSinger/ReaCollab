@@ -12,6 +12,7 @@
 - Tests: SHA-256, chunk normalization with real REAPER chunks, state formats, sync engine scenarios with a fake project (publish, join, remote edits, reverts, item moves, rejects, reconnect); the network test runs two sync engines against the real server (join, edits, revert, add/delete tracks, uploaded big state, reconnect).
 - Verified with two REAPER 7.39 instances: join, volume/pan, FX parameter, item move, envelope point, marker, tempo marker, new/deleted track, reorder, rename, new send and FX all end up identical; an edit of a track the other person holds is undone.
 - Not yet: media files (audio items must exist at the same path everywhere, M5), deferring changes during playback (M4), the project's base time signature.
+- CI: the extension is built and tested on Windows only for now; Linux and macOS are disabled until their builds are fixed.
 
 ### M2 – Client connect, presence, locks
 - Extension connects to the server over WebSocket (IXWebSocket on its own network thread, no TLS yet; messages are handled on REAPER's main thread). Reconnects with backoff (1–30 s), reuses the session token, and falls back to the password if the token expired.
