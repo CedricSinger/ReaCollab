@@ -22,9 +22,10 @@ jobs:
           - os: windows-latest
             preset: windows-x64
             artifact: extension/build/windows-x64/Release/reaper_reacollab.dll
-          - os: macos-latest
-            preset: macos-universal
-            artifact: extension/build/macos-universal/reaper_reacollab.dylib
+          # macOS is temporarily disabled to keep CI fast; re-enable before release (M8):
+          # - os: macos-latest
+          #   preset: macos-universal
+          #   artifact: extension/build/macos-universal/reaper_reacollab.dylib
           # Oldest available runner for broad glibc compatibility.
           - os: ubuntu-22.04
             preset: linux-x64
