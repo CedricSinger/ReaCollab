@@ -135,7 +135,7 @@ An **op** is a state-based change of one object. State-based (full snapshot of t
   "object_id": "{GUID}",
   "before_hash": "sha256 | null",
   "after_hash": "sha256 | null",
-  "after_state_ref": "sha256",
+  "after_state": "normalized state text (optional, inline)",
   "reverts_op_id": "uuid | null",
   "media_refs": ["sha256", "..."],
   "fx_refs": [{"format": "VST3", "id": "...", "name": "..."}]
@@ -143,7 +143,7 @@ An **op** is a state-based change of one object. State-based (full snapshot of t
 ```
 
 - `seq` is assigned by the server only.
-- States are stored as blobs (deduplicated by hash); the op references them.
+- States are stored as blobs (deduplicated by hash); `after_hash` is both the state's hash and its blob key. The state is sent inline (`after_state`) or uploaded first via `PUT /blobs/{hash}`. *(Changed in M1: the separate `after_state_ref` was dropped because states are stored uncompressed, so it always equaled `after_hash`.)*
 - A **transaction** (`tx_id`) groups ops detected in the same detection tick (e.g. moving an item between tracks changes two tracks). Undo works on whole transactions.
 
 ---
@@ -169,6 +169,7 @@ Known noise source: some plugins change their state blob without user interactio
 - The server is the only authority. Lock requests are first-come-first-served.
 - Local edits made between request and grant are held in a pending buffer; on deny they are reverted.
 - Disconnect: heartbeat every 5 s; server releases all locks of a client after 15 s without heartbeat.
+- Implicit locks are requested with `ttl_ms` (2000); the server expires them unless a commit on the object renews them. Multi-object locks (item moves) use `atomic: true`. *(M1)*
 
 ### UI feedback
 Lock state is shown in the ReaImGui panel (list of tracks with owner name/color). Do **not** encode locks into track names or colors, since that would change the chunk and get synced.
@@ -265,22 +266,26 @@ If both have the plugin but versions differ, show a warning on the affected trac
 ### Messages (v1)
 | Direction | Type | Purpose |
 |---|---|---|
-| C→S | `hello` | auth (session, password/token, user name, client version) |
+| C→S | `hello` | auth (session, password/token, user name, client version); `create: true` creates the session (host) |
 | S→C | `welcome` | user id, token, current seq, users, locks, plugin manifests |
 | C→S / S→C | `ping` / `pong` | heartbeat |
-| C→S | `lock.request` / `lock.release` | object ids |
-| S→C | `lock.granted` / `lock.denied` | |
+| C→S | `lock.request` / `lock.release` | object refs, optional `ttl_ms`, `atomic` |
+| S→C | `lock.result` | granted and denied (with holder) in one response *(M1: replaces `lock.granted` / `lock.denied`)* |
 | S→all | `lock.changed` | lock table delta |
 | C→S | `op.submit` | transaction (list of ops without seq) |
-| S→C | `op.ack` / `op.reject` | assigned seqs, or reason (`lock`, `stale_before_hash`, `missing_media`) |
+| S→C | `op.ack` / `op.reject` | assigned seqs, or reason (`lock`, `stale_before_hash`, `missing_state`, `missing_media`, `invalid`) |
 | S→all | `op.broadcast` | transaction with seqs |
-| C→S | `sync.since` | last seq → ops or snapshot |
+| C→S | `sync.since` | last seq → `sync.ops` or `sync.snapshot` |
 | C↔S | `presence` | play state, cursor, selection |
+| S→all | `user.joined` / `user.left` | connection state of a user |
+| S→C | `error` | generic error with code |
 | C→S | `plugin.manifest` | own manifest |
 | C→S→C | `plugin.request` / `plugin.offer` / `plugin.decline` | transfer handshake |
 | C→S→C | `freeze.request` | ask owner to freeze |
 
 Validation on the server for `op.submit`: author holds the lock for every object, and `before_hash` equals the server's current hash. Otherwise reject; the client resyncs that object from the server.
+
+Full message schemas: [docs/protocol.md](docs/protocol.md). Media referenced by an op must be uploaded **before** the op is submitted (otherwise `missing_media`); the server does not hold back broadcasts.
 
 ---
 
@@ -380,7 +385,7 @@ ReaPack index, release workflow, Docker image, docs (`hosting-tailscale.md`, `ho
 - Caddy/nginx/Traefik terminates TLS → `wss://collab.example.com/ws`. Provide an example Caddyfile. Raise upload size limits for `/blobs`.
 
 ### Server config (env vars / flags)
-`REACOLLAB_LISTEN`, `REACOLLAB_DATA_DIR`, `REACOLLAB_MAX_BLOB_SIZE`, `REACOLLAB_PLUGIN_TTL`, `REACOLLAB_LOG_LEVEL`.
+`REACOLLAB_LISTEN`, `REACOLLAB_DATA_DIR`, `REACOLLAB_MAX_BLOB_SIZE`, `REACOLLAB_PLUGIN_TTL`, `REACOLLAB_LOG_LEVEL`, `REACOLLAB_CREATE_PASSWORD` (optional; if set, required to create sessions — recommended when the server is reachable via a public reverse proxy).
 
 ---
 

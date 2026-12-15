@@ -6,15 +6,19 @@ import (
 	"log/slog"
 	"net/http"
 	"time"
+
+	"github.com/CedricSinger/ReaCollab/server/internal/protocol"
 )
 
 // ProtocolVersion is the WebSocket protocol version spoken by this server (see docs/protocol.md).
-const ProtocolVersion = 1
+const ProtocolVersion = protocol.Version
 
 // Options configures the HTTP handler.
 type Options struct {
 	Version string
 	Logger  *slog.Logger
+	WS      http.Handler                          // serves GET /ws (optional)
+	Blobs   interface{ Register(*http.ServeMux) } // registers /blobs routes (optional)
 }
 
 // NewHandler returns the root HTTP handler.
@@ -24,6 +28,12 @@ func NewHandler(opts Options) http.Handler {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", healthz(opts.Version))
+	if opts.WS != nil {
+		mux.Handle("GET /ws", opts.WS)
+	}
+	if opts.Blobs != nil {
+		opts.Blobs.Register(mux)
+	}
 	return logRequests(opts.Logger, mux)
 }
 

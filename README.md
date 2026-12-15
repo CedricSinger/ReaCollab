@@ -2,7 +2,7 @@
 
 Real-time collaboration for [REAPER](https://www.reaper.fm/): several people work remotely on the same REAPER project, and changes sync live.
 
-> **Status:** early development (milestone M0: scaffold). Nothing usable yet. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and roadmap.
+> **Status:** early development. The server core (M1) is done; the extension does not connect to it yet (M2). Nothing usable for end users yet. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and roadmap.
 
 ## Components
 
@@ -27,7 +27,7 @@ Copy the built `reaper_reacollab.*` into REAPER's `UserPlugins` folder (*Options
 
 ### Server
 
-Requirements: Go 1.24+.
+Requirements: Go 1.26+.
 
 ```sh
 cd server
@@ -52,6 +52,9 @@ Configuration (flags override environment variables):
 | `REACOLLAB_MAX_BLOB_SIZE` | `-max-blob-size` | `2GiB` |
 | `REACOLLAB_PLUGIN_TTL` | `-plugin-ttl` | `24h` |
 | `REACOLLAB_LOG_LEVEL` | `-log-level` | `info` |
+| `REACOLLAB_CREATE_PASSWORD` | (env only) | unset: anyone who reaches the server may create sessions |
+
+The server stores everything in the data directory: `reacollab.db` (SQLite: sessions, users, operation log, current state) and `blobs/` (track states, media). The WebSocket protocol is documented in [docs/protocol.md](docs/protocol.md).
 
 ## License
 

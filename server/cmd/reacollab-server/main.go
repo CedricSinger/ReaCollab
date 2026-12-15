@@ -11,12 +11,21 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
+	"github.com/CedricSinger/ReaCollab/server/internal/auth"
+	"github.com/CedricSinger/ReaCollab/server/internal/blob"
 	"github.com/CedricSinger/ReaCollab/server/internal/config"
 	"github.com/CedricSinger/ReaCollab/server/internal/httpapi"
+	"github.com/CedricSinger/ReaCollab/server/internal/oplog"
+	"github.com/CedricSinger/ReaCollab/server/internal/session"
+	"github.com/CedricSinger/ReaCollab/server/internal/ws"
 )
+
+// tokenTTL is the sliding lifetime of bearer tokens.
+const tokenTTL = time.Hour
 
 // version is set at build time via -ldflags "-X main.version=...".
 var version = "dev"
@@ -25,7 +34,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
 		os.Exit(healthcheck(os.Args[2:]))
 	}
-	if err := run(os.Args[1:]); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Args[1:], os.Getenv, nil); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			os.Exit(0)
 		}
@@ -34,8 +45,10 @@ func main() {
 	}
 }
 
-func run(args []string) error {
-	cfg, err := config.Load(args, os.Getenv)
+// run starts the server and blocks until ctx is done. If ready is non-nil it
+// is called with the bound address once the server accepts connections.
+func run(ctx context.Context, args []string, getenv func(string) string, ready func(addr string)) error {
+	cfg, err := config.Load(args, getenv)
 	if err != nil {
 		return err
 	}
@@ -47,22 +60,56 @@ func run(args []string) error {
 		return fmt.Errorf("create data dir: %w", err)
 	}
 
+	store, err := oplog.Open(filepath.Join(cfg.DataDir, "reacollab.db"))
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer store.Close()
+
+	blobs, err := blob.New(filepath.Join(cfg.DataDir, "blobs"), cfg.MaxBlobSize)
+	if err != nil {
+		return fmt.Errorf("open blob store: %w", err)
+	}
+
+	tokens := auth.NewTokens(tokenTTL, nil)
+	manager := session.NewManager(store, blobs, tokens, logger, session.Options{
+		CreatePassword: cfg.CreatePassword,
+		ServerVersion:  version,
+	})
+
 	srv := &http.Server{
-		Addr:              cfg.Listen,
-		Handler:           httpapi.NewHandler(httpapi.Options{Version: version, Logger: logger}),
+		Addr: cfg.Listen,
+		Handler: httpapi.NewHandler(httpapi.Options{
+			Version: version,
+			Logger:  logger,
+			WS:      &ws.Handler{Manager: manager, Logger: logger},
+			Blobs:   &blob.Handler{Store: blobs, Auth: tokens, Logger: logger},
+		}),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		// No Read/WriteTimeout: WebSocket connections and blob transfers are long-lived.
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	ln, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		return err
+	}
+
+	go manager.Run(ctx)
 
 	errCh := make(chan error, 1)
+	creation := "open to anyone who can reach the server"
+	if cfg.CreatePassword != "" {
+		creation = "requires REACOLLAB_CREATE_PASSWORD"
+	}
 	go func() {
-		logger.Info("listening", "addr", cfg.Listen, "version", version, "data_dir", cfg.DataDir)
-		errCh <- srv.ListenAndServe()
+		logger.Info("listening", "addr", ln.Addr().String(), "version", version, "data_dir", cfg.DataDir,
+			"session_creation", creation)
+		errCh <- srv.Serve(ln)
 	}()
+	if ready != nil {
+		ready(ln.Addr().String())
+	}
 
 	select {
 	case err := <-errCh:
@@ -71,6 +118,7 @@ func run(args []string) error {
 	}
 
 	logger.Info("shutting down")
+	manager.CloseAll("server shutting down") // WebSockets are hijacked; Shutdown does not close them
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
