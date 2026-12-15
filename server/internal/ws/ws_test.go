@@ -551,21 +551,12 @@ func TestReconnectSyncSince(t *testing.T) {
 }
 
 func TestHeartbeatTimeoutReleasesLocks(t *testing.T) {
-	e := newEnv(t, session.Options{HeartbeatTimeout: 300 * time.Millisecond})
+	// The timeout must be long enough for Bob's reconnect below, also on slow CI
+	// runners with the race detector.
+	e := newEnv(t, session.Options{HeartbeatTimeout: time.Second})
 	alice, _ := e.join("demo", "Alice", "pw", true)
-	bob, _ := e.join("demo", "Bob", "pw", false)
 
-	bob.lock(track(1))
-	alice.expect(protocol.TypeLockChanged, nil)
-
-	// A quick reconnect keeps the lock.
-	bob.conn.Close(websocket.StatusNormalClosure, "")
-	bob, _ = e.rejoin("demo", bob.token)
-	if r := alice.lock(track(1)); len(r.Denied) != 1 || r.Denied[0].Holder != bob.userID {
-		t.Fatalf("lock after reconnect = %+v", r)
-	}
-
-	// Alice keeps pinging; Bob goes silent and is disconnected, his locks released.
+	// Alice keeps pinging from the start, so only Bob can time out.
 	stop := make(chan struct{})
 	defer close(stop)
 	go func() {
@@ -580,6 +571,19 @@ func TestHeartbeatTimeoutReleasesLocks(t *testing.T) {
 			}
 		}
 	}()
+
+	bob, _ := e.join("demo", "Bob", "pw", false)
+	bob.lock(track(1))
+	alice.expect(protocol.TypeLockChanged, nil)
+
+	// A quick reconnect keeps the lock.
+	bob.conn.Close(websocket.StatusNormalClosure, "")
+	bob, _ = e.rejoin("demo", bob.token)
+	if r := alice.lock(track(1)); len(r.Denied) != 1 || r.Denied[0].Holder != bob.userID {
+		t.Fatalf("lock after reconnect = %+v", r)
+	}
+
+	// Bob goes silent and is disconnected, his locks released.
 	var lc protocol.LockChanged
 	alice.expect(protocol.TypeLockChanged, &lc)
 	if lc.Changes[0].Object != track(1) || lc.Changes[0].Holder != "" {
