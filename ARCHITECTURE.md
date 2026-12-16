@@ -78,7 +78,7 @@ The **server is authoritative** for: lock ownership, operation order (sequence n
 | Compression | zstd (chunks, optional in v1) |
 | Zip (plugin packages) | miniz |
 | Build | CMake + CMakePresets |
-| CI | GitHub Actions matrix: win-x64, macos-universal, linux-x64 (for now Windows only; Linux and macOS are re-enabled once their builds work, at the latest for M8) |
+| CI | GitHub Actions matrix: win-x64, macos-universal, linux-x64 (for now Windows only; Linux and macOS are re-enabled once their builds work, at the latest for M9) |
 | Distribution | ReaPack repository (type `extension`) + GitHub Releases |
 
 ### Server
@@ -109,6 +109,7 @@ Every synced object has a stable ID and a **state** (normalized text) whose SHA-
 | `markers` | fixed `markers` | markers and regions | Global |
 | `project` | fixed `project` | selected project settings (sample rate, timebase, etc.) | Global, rarely changed |
 | `media` | SHA-256 | file content | Not locked; immutable blobs |
+| `render` | track GUID | rendered audio of a track for participants without its plugins (§12.5) | Not locked; written only by the renderer |
 
 State formats of the global objects *(M3)* (text, one record per line, numbers as `%.12g`):
 - `tracklist`: `TRACKLIST 1`, then `T <guid> <folder depth>` per track (`I_FOLDERDEPTH`).
@@ -264,7 +265,7 @@ Lock state is shown in the ReaImGui panel (list of tracks with owner name/color)
 - **Offline until downloaded:** states are applied without waiting for their media (the items show as offline); when a download finishes, the objects using it are applied again (not during playback, and not while they have unsent local edits).
 - If a hashed file disappears locally, its reference stays in the state (others still have the file).
 - Media folder: setting in the session window, default `<REAPER resource path>/ReaCollab`.
-- Not handled: file paths inside plugin states (e.g. samplers like ReaSamplOmatic5000 store their sample path in the plugin state) and the media of subprojects (an `.rpp` source syncs as one file, not the files it uses).
+- Not handled: file paths inside plugin states (e.g. samplers like ReaSamplOmatic5000 store their sample path in the plugin state; planned in §12.4) and the media of subprojects (an `.rpp` source syncs as one file, not the files it uses).
 
 ---
 
@@ -290,10 +291,32 @@ Safeguards:
 - No code that touches license files, activation, iLok or similar.
 - JSFX (plain text) use the same flow but are small; still require confirmation.
 
-### 12.4 Fallback: freeze
-"Ask owner to freeze track" sends a request; the owner freezes the track with REAPER's native freeze, which syncs as normal audio.
+### 12.4 Plugin data files (samples, impulse responses, presets)
+Plugins such as samplers or convolution reverbs keep the path of a data file in their state. Without help the receiver's plugin looks for the sender's path. ReaCollab does not parse plugin formats; instead the user names the files and ReaCollab rewrites exactly those paths, the same way M5 rewrites `FILE` paths of items.
 
-### 12.5 Version mismatch
+- **Plugin data folder:** a per-user setting (default `<media folder>/plugin-data`), independent of sessions. Received files go to `<plugin data folder>/<sha256>/<file name>` (content-addressed, so the same sample is stored once across sessions). No agreement on shared folders between users is needed, and it works across operating systems.
+- **Registering files:** a small dialog per FX ("Plugin files…") where the user adds the file(s) the plugin uses. It is pre-filled with candidates found by a plain text search for existing file paths in the plugin state (see below). Registrations are stored with the track (`P_EXT:reacollab_fxfiles`, keyed by FX GUID → list of `{path as stored in the state, sha256, file name}`), so they sync with the track chunk and need no new object type.
+- **Send:** the file is hashed and uploaded through the media pipeline of M5 (its hash goes into `media_refs`). In the outgoing state every occurrence of a registered path is replaced by the reference `media/<sha256>/<file name>`.
+- **Apply:** each reference is replaced by the local path of that file on the receiving machine (its own copy if it has the same content, otherwise the downloaded file in the plugin data folder), written in that machine's native form (drive letters, separators). Until the download has finished the track is applied again when it arrives, as for media.
+- **Where the path lives in the state:**
+  - Text states (JSFX, many plugins that store XML): replace the text.
+  - VST/VST3/CLAP states are base64 in the chunk: decode, replace, encode. Only when the replacement is safe: the path is found as plain UTF-8 or UTF-16LE (common on Windows) text and the format either has no length fields around it, or a known format adapter fixes them (first adapter: JUCE's binary XML, `copyXmlToBinary` with magic header and size field, used by many plugins).
+  - Compressed or encrypted states, and binary formats without an adapter, are not rewritten; the dialog says so and points to remote rendering (§12.5).
+- **Check after apply:** read the FX state back; if the rewritten path is not in it (the plugin rejected or re-serialized it), show a warning on the track instead of failing silently. If a registered path no longer occurs in the sender's state (another sample was loaded), the dialog marks the entry as stale.
+- **Safety:** files only ever go into the plugin data folder; nothing outside it is written, nothing is overwritten (content-addressed names); size limit as for media.
+- Verify in REAPER: how the base64 FX state is laid out per format in the track chunk (VST2 header vs. VST3/CLAP), and that `SetTrackStateChunk` with a rewritten state loads the new path for common samplers (ReaSamplOmatic5000 first).
+
+### 12.5 Remote rendering (one-sided freeze)
+For plugins a participant does not have (licensed, other OS) and whose data cannot be rewritten. Replaces the earlier "ask owner to freeze": only the side without the plugin gets audio, the others keep working with the real plugin, and the side without it can still edit the track.
+
+- **The real track stays shared.** A participant without the plugin keeps the full track: items, MIDI, envelopes and the plugin state. REAPER shows the plugin as offline but keeps its state, so editing MIDI notes or items and syncing them back does not lose the plugin's settings.
+- **Renderer:** any participant who can load all FX of the track (from the manifests, §12.1); preferably the last editor of the track. It renders the track's output in the background (not during playback or recording, changes coalesced with a delay) and uploads the audio as a blob. A new object type `render` (ID: track GUID) holds `{input hash, blob hash, length, sample rate, renderer}`; it is not locked and is written only by the renderer.
+- **Input hash:** everything that changes the result: the track state, the tempo object and the states of tracks that send into it. A changed input hash means the render is stale; the renderer renders again.
+- **Playback on the side without the plugin (local only, never synced):** a local proxy track with the rendered audio; the original track's output is muted locally (local-only field, kept like `SEL` in §5.2). While a newer render is pending the old one keeps playing and the track shows "re-rendering"; with no renderer online it shows "rendered audio is out of date".
+- **Remote edit loop:** Bob edits MIDI on the real track → normal sync → Alice's client sees the stale render, renders, uploads → Bob's proxy updates (seconds to tens of seconds).
+- Verify in REAPER: how to render one track without blocking the renderer's UI noticeably (freeze vs. "apply FX to new take" vs. a render to file of the track), what freeze/render does with receives, and that a missing plugin's state survives `GetTrackStateChunk`/`SetTrackStateChunk` unchanged.
+
+### 12.6 Version mismatch
 If both have the plugin but versions differ, show a warning on the affected tracks.
 
 ---
@@ -323,7 +346,7 @@ If both have the plugin but versions differ, show a warning on the affected trac
 | S→C | `error` | generic error with code |
 | C→S | `plugin.manifest` | own manifest |
 | C→S→C | `plugin.request` / `plugin.offer` / `plugin.decline` | transfer handshake |
-| C→S→C | `freeze.request` | ask owner to freeze |
+| S→C | `render.status` | a render is pending, done or stale (§12.5); renders themselves are objects of type `render` |
 
 Validation on the server for `op.submit`: author holds the lock for every object, and `before_hash` equals the server's current hash. Otherwise reject; the client resyncs that object from the server.
 
@@ -409,10 +432,14 @@ HistoryMirror, History window, Collab Undo/Redo actions, transaction grouping, r
 *Done when:* each user undoes only their own changes; undo is refused with a clear message if the object was changed by someone else since.
 
 **M7 – Plugins**
-Manifest parsing, missing-plugin view, transfer handshake, packaging/installation, compatibility check, disclaimer, freeze request, version warning.
-*Done when:* a free VST3 and a JSFX can be transferred and loaded on the other machine after rescan.
+Manifest parsing, missing-plugin view, transfer handshake, packaging/installation, compatibility check, disclaimer, version warning; plugin data files (§12.4): plugin data folder, "Plugin files…" dialog, path rewriting in text and base64 states, JUCE adapter, check after apply.
+*Done when:* a free VST3 and a JSFX can be transferred and loaded on the other machine after rescan; a ReaSamplOmatic5000 track with a registered sample plays the same sample on a machine with a different OS and folder layout.
 
-**M8 – Release**
+**M8 – Remote rendering**
+`render` objects, renderer choice from manifests, background rendering with input hash, local proxy track and local mute, status in UI (§12.5).
+*Done when:* a participant without an instrument plugin edits MIDI notes on its track and hears the updated audio rendered by a participant who has the plugin, while the plugin's state stays intact.
+
+**M9 – Release**
 ReaPack index, release workflow, Docker image, docs (`hosting-tailscale.md`, `hosting-reverse-proxy.md`, `setup-shortcuts.md`), README with screenshots.
 
 ---
@@ -444,6 +471,8 @@ ReaPack index, release workflow, Docker image, docs (`hosting-tailscale.md`, `ho
 | REAPER version differences in chunk format | Send REAPER version in `hello`; warn on major mismatch |
 | Large projects → slow initial join | Parallel downloads, progress UI, resumable transfers |
 | GUID duplicates (e.g. imported track templates) | Detect duplicate GUIDs on session start; regenerate locally before upload |
+| Rewriting paths in binary plugin states corrupts them | Only rewrite text, or known formats via adapters; read back and warn after apply; fall back to remote rendering (§12.4) |
+| Rendering blocks the renderer's UI or is slow for long projects | Render only when idle and after a delay; measure; later render only the changed time range (§12.5) |
 
 **Open decisions:** final project name; license confirmation; whether the server should also offer a minimal web dashboard (session list, history) later.
 

@@ -235,5 +235,5 @@ Transactions in `sync.ops` never carry inline states.
 
 ## Not implemented yet
 
-`plugin.manifest`, `plugin.request`, `plugin.offer`, `plugin.decline` (M7) and `freeze.request`
-(M7) are answered with `error` / `not_implemented`.
+`plugin.manifest`, `plugin.request`, `plugin.offer`, `plugin.decline` (M7) are answered with
+`error` / `not_implemented`. `render.status` (M8, server to client) is not sent yet.

@@ -183,7 +183,7 @@ func (s *Session) Handle(ctx context.Context, c *Client, e protocol.Envelope, ra
 			mem.presence = &p
 			s.broadcastLocked(c, protocol.PresenceMsg{Envelope: env(protocol.TypePresence, ""), UserID: c.UserID, Presence: p})
 		}
-	case "plugin.manifest", "plugin.request", "plugin.offer", "plugin.decline", "freeze.request":
+	case "plugin.manifest", "plugin.request", "plugin.offer", "plugin.decline":
 		s.sendLocked(c, errMsg(e.ID, protocol.ErrNotImplemented, e.Type+" is not implemented yet"))
 	default:
 		s.sendLocked(c, errMsg(e.ID, protocol.ErrBadRequest, fmt.Sprintf("unknown message type %q", e.Type)))
