@@ -79,6 +79,7 @@ add_library(reacollab_core STATIC
   src/core/url.cpp
   src/core/sha256.cpp
   src/core/chunk.cpp
+  src/core/media.cpp
   src/core/project_state.cpp
   src/core/sync_engine.cpp
 )
@@ -94,8 +95,13 @@ target_link_libraries(reacollab_core PUBLIC nlohmann_json)
 add_library(reacollab_net STATIC
   src/net/ws_transport.cpp
   src/net/blob_client.cpp
+  src/net/media_library.cpp
 )
 target_link_libraries(reacollab_net PUBLIC reacollab_core PRIVATE ixwebsocket)
+if(WIN32)
+  # IXWebSocket pulls in windows.h; its min/max macros would break std::min/std::max.
+  target_compile_definitions(reacollab_net PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
 
 # ---------------------------------------------------------------------------
 # REAPER extension

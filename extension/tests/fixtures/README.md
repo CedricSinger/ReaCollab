@@ -16,3 +16,7 @@ and after pure UI actions. `test_chunk.cpp` checks that each UI action normalize
 | `folder_base.chunk` / `folder_collapsed.chunk` | a folder track, then collapsing it |
 | `send_receiver.chunk` / `send_receiver_reordered.chunk` | the send's receiver before and after moving the source track from index 1 to 3 |
 | `master.chunk` | the master track |
+
+`track_audio.chunk` is **synthetic** (written by hand after REAPER's RPP format, not recorded):
+audio items with a plain source, a section source and a file name that needs `'` quoting.
+Replace it with a recorded chunk when REAPER is at hand.

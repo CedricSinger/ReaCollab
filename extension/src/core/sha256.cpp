@@ -1,7 +1,7 @@
 #include "core/sha256.h"
 
-#include <array>
-#include <cstdint>
+#include <algorithm>
+#include <cstring>
 
 namespace reacollab {
 
@@ -58,30 +58,52 @@ void Block(std::array<uint32_t, 8>& h, const uint8_t* p) {
 
 }  // namespace
 
-std::string Sha256Hex(std::string_view data) {
-  std::array<uint32_t, 8> h = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                               0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-  const auto* p = reinterpret_cast<const uint8_t*>(data.data());
-  const size_t n = data.size();
-  size_t i = 0;
-  for (; i + 64 <= n; i += 64) Block(h, p + i);
+Sha256::Sha256() {
+  h_ = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+}
 
+void Sha256::Update(std::string_view data) {
+  const auto* p = reinterpret_cast<const uint8_t*>(data.data());
+  size_t n = data.size();
+  total_ += n;
+  if (bufLen_ > 0) {
+    const size_t take = std::min(n, 64 - bufLen_);
+    std::memcpy(buf_.data() + bufLen_, p, take);
+    bufLen_ += take;
+    p += take;
+    n -= take;
+    if (bufLen_ < 64) return;
+    Block(h_, buf_.data());
+    bufLen_ = 0;
+  }
+  for (; n >= 64; p += 64, n -= 64) Block(h_, p);
+  std::memcpy(buf_.data(), p, n);
+  bufLen_ = n;
+}
+
+std::string Sha256::FinalHex() {
   uint8_t tail[128] = {};
-  const size_t rest = n - i;
-  for (size_t k = 0; k < rest; ++k) tail[k] = p[i + k];
-  tail[rest] = 0x80;
-  const size_t tailLen = rest + 1 + 8 <= 64 ? 64 : 128;
-  const uint64_t bits = uint64_t(n) * 8;
+  std::memcpy(tail, buf_.data(), bufLen_);
+  tail[bufLen_] = 0x80;
+  const size_t tailLen = bufLen_ + 1 + 8 <= 64 ? 64 : 128;
+  const uint64_t bits = total_ * 8;
   for (int k = 0; k < 8; ++k) tail[tailLen - 1 - k] = uint8_t(bits >> (8 * k));
-  Block(h, tail);
-  if (tailLen == 128) Block(h, tail + 64);
+  Block(h_, tail);
+  if (tailLen == 128) Block(h_, tail + 64);
 
   static const char* hex = "0123456789abcdef";
   std::string out;
   out.reserve(64);
-  for (uint32_t v : h)
+  for (uint32_t v : h_)
     for (int s = 28; s >= 0; s -= 4) out.push_back(hex[(v >> s) & 0xf]);
+  *this = Sha256();
   return out;
+}
+
+std::string Sha256Hex(std::string_view data) {
+  Sha256 h;
+  h.Update(data);
+  return h.FinalHex();
 }
 
 }  // namespace reacollab

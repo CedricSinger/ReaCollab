@@ -2,6 +2,8 @@
 //
 // Layout: <root>/<session>/<hash[0:2]>/<hash>. Uploads are written to a temp
 // file, verified and then renamed into place, so readers never see partial blobs.
+// Large blobs (media) can be uploaded in ranges; the unfinished part is kept in
+// <root>/.partial/<session>/<hash> so an interrupted upload can be resumed.
 package blob
 
 import (
@@ -12,6 +14,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
+	"time"
 
 	"github.com/CedricSinger/ReaCollab/server/internal/protocol"
 )
@@ -21,20 +25,33 @@ var (
 	ErrTooLarge     = errors.New("blob exceeds the maximum size")
 	ErrInvalidKey   = errors.New("invalid session or hash")
 	ErrNotFound     = errors.New("blob not found")
+	ErrBadOffset    = errors.New("upload offset does not match the stored part")
 )
 
 // Store is a blob store rooted at a directory.
 type Store struct {
 	root    string
 	tmp     string
+	partial string
 	maxSize int64
+
+	mu    sync.Mutex
+	locks map[string]*sync.Mutex // per partial upload
 }
 
 // New creates the store directories.
 func New(root string, maxSize int64) (*Store, error) {
-	s := &Store{root: root, tmp: filepath.Join(root, ".tmp"), maxSize: maxSize}
-	if err := os.MkdirAll(s.tmp, 0o750); err != nil {
-		return nil, err
+	s := &Store{
+		root:    root,
+		tmp:     filepath.Join(root, ".tmp"),
+		partial: filepath.Join(root, ".partial"),
+		maxSize: maxSize,
+		locks:   map[string]*sync.Mutex{},
+	}
+	for _, d := range []string{s.tmp, s.partial} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			return nil, err
+		}
 	}
 	return s, nil
 }
@@ -143,6 +160,142 @@ func (s *Store) Put(session, hash string, r io.Reader) (created bool, err error)
 	}
 	tmp = nil
 	return true, nil
+}
+
+func (s *Store) partialPath(session, hash string) (string, error) {
+	if !protocol.ValidSessionName(session) || !protocol.ValidHash(hash) {
+		return "", ErrInvalidKey
+	}
+	return filepath.Join(s.partial, session, hash), nil
+}
+
+// lockPartial serializes range uploads of the same blob.
+func (s *Store) lockPartial(key string) func() {
+	s.mu.Lock()
+	l, ok := s.locks[key]
+	if !ok {
+		l = &sync.Mutex{}
+		s.locks[key] = l
+	}
+	s.mu.Unlock()
+	l.Lock()
+	return l.Unlock
+}
+
+// PartialSize returns how many bytes of an unfinished range upload are stored.
+func (s *Store) PartialSize(session, hash string) int64 {
+	p, err := s.partialPath(session, hash)
+	if err != nil {
+		return 0
+	}
+	st, err := os.Stat(p)
+	if err != nil {
+		return 0
+	}
+	return st.Size()
+}
+
+// PutRange stores the bytes [offset, offset+len) of a blob of the given total size.
+// offset must equal the size stored so far (ErrBadOffset otherwise; stored tells
+// where to continue). When the last byte arrives the blob is verified and moved
+// into place (complete=true). If the blob exists already, nothing is read and
+// complete is true.
+func (s *Store) PutRange(session, hash string, offset, total int64, r io.Reader) (stored int64, complete, created bool, err error) {
+	dst, err := s.path(session, hash)
+	if err != nil {
+		return 0, false, false, err
+	}
+	pp, _ := s.partialPath(session, hash)
+	if total > s.maxSize || total < 0 {
+		return 0, false, false, ErrTooLarge
+	}
+	unlock := s.lockPartial(pp)
+	defer unlock()
+	if s.Has(session, hash) {
+		os.Remove(pp)
+		return total, true, false, nil
+	}
+
+	cur := s.PartialSize(session, hash)
+	if offset != cur {
+		return cur, false, false, ErrBadOffset
+	}
+	if err := os.MkdirAll(filepath.Dir(pp), 0o750); err != nil {
+		return cur, false, false, err
+	}
+	f, err := os.OpenFile(pp, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o640)
+	if err != nil {
+		return cur, false, false, err
+	}
+	n, err := io.Copy(f, io.LimitReader(r, total-cur))
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	stored = cur + n
+	if err != nil {
+		return stored, false, false, err
+	}
+	if stored < total {
+		return stored, false, false, nil
+	}
+
+	// Complete: verify and move into place.
+	got, err := hashFile(pp)
+	if err != nil {
+		return stored, false, false, err
+	}
+	if got != hash {
+		os.Remove(pp)
+		return 0, false, false, fmt.Errorf("%w (got %s)", ErrHashMismatch, got)
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+		return stored, false, false, err
+	}
+	if err := os.Rename(pp, dst); err != nil {
+		if s.Has(session, hash) {
+			os.Remove(pp)
+			return total, true, false, nil
+		}
+		return stored, false, false, err
+	}
+	return total, true, true, nil
+}
+
+// CleanPartials removes unfinished uploads that were not continued for maxAge.
+func (s *Store) CleanPartials(maxAge time.Duration) (removed int) {
+	cutoff := time.Now().Add(-maxAge)
+	sessions, _ := os.ReadDir(s.partial)
+	for _, sd := range sessions {
+		dir := filepath.Join(s.partial, sd.Name())
+		files, _ := os.ReadDir(dir)
+		for _, f := range files {
+			if info, err := f.Info(); err == nil && info.ModTime().Before(cutoff) {
+				p := filepath.Join(dir, f.Name())
+				unlock := s.lockPartial(p)
+				if os.Remove(p) == nil {
+					removed++
+				}
+				unlock()
+				s.mu.Lock()
+				delete(s.locks, p)
+				s.mu.Unlock()
+			}
+		}
+	}
+	return removed
+}
+
+func hashFile(p string) (string, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // HashBytes returns the lowercase hex SHA-256 of b.

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### M5 – Sessions & media
+- Audio (and other media) files are transferred: paths in tracks are replaced by references to the file's content (SHA-256), files are uploaded before the change that uses them and downloaded by everyone else into the media folder (`<media folder>/<session>/media/<hash>/<name>`). The host keeps using their own files.
+- Changes are applied without waiting for their media (items show as offline) and applied again once the file is there.
+- Hashing in the background with a cache on disk; nothing is sent until a new file is hashed; recordings are hashed and uploaded after recording stops.
+- Transfers are streamed and resumable: the server accepts uploads in pieces (`PUT` with `Content-Range`, `Upload-Offset`) and cleans up unfinished uploads after 24 h; downloads continue `.part` files with `Range`. Verified before use, retried with backoff.
+- Session window: media folder setting (default `<REAPER resource path>/ReaCollab`) and transfer progress; `ReaCollab_GetStatus` reports it under `media`.
+- Joining replaces the open project's content as before; no `.rpp` is generated (ARCHITECTURE.md §10).
+- Tests: range uploads (store and HTTP), media references and path rewriting (with a synthetic audio chunk fixture), incremental SHA-256, engine behavior with fake media (upload before submit, retries, `missing_media`, hashing in progress, download and refresh, refresh deferred during playback); the network test transfers files between two clients over the real server, including an interrupted upload and download.
+- Not handled: file paths inside plugin states (e.g. sampler plugins) and the media of subprojects.
+- Not yet verified in REAPER itself.
+
 ### M4 – Playback deferral
 - Incoming changes are held back while playing or recording and applied after stop, in order and in one UI refresh block. Setting per user in the session window ("Hold others' changes": while playing or recording (default), only while recording, never); stored in ExtState.
 - Held-back transactions are merged per object (only the newest state is kept), and their states are downloaded during playback.

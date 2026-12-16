@@ -5,6 +5,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <random>
 #include <string>
@@ -14,7 +16,11 @@
 #include "core/sync_engine.h"
 #include "core/url.h"
 #include "fake_project.h"
+#include <ixwebsocket/IXHttpClient.h>
+
+#include "core/sha256.h"
 #include "net/blob_client.h"
+#include "net/media_library.h"
 #include "net/ws_transport.h"
 
 using namespace reacollab;
@@ -66,6 +72,8 @@ struct SyncPeer {
   SyncEngine engine;
   std::string httpBase;
   std::string token;
+  net::MediaLibrary* media = nullptr;
+  std::string session;
 
   SyncPeer(SessionClient::Timing t, SyncEngine::Timing st, std::string http)
       : client(transport, Now, t), engine(client, project, blobs, Now, st), httpBase(std::move(http)) {
@@ -78,6 +86,10 @@ struct SyncPeer {
       blobs.Configure(httpBase, token);
     }
     blobs.Poll(engine);
+    if (media) {
+      media->Configure(httpBase, token, session);
+      media->Poll(engine);
+    }
     client.Tick();
     engine.Tick();
   }
@@ -178,6 +190,114 @@ void SyncScenario(const ServerUrl& url, const std::string& session) {
   alice.client.Disconnect();
 }
 
+std::string RandomBytes(size_t n, uint32_t seed) {
+  std::mt19937 rng(seed);
+  std::string s(n, '\0');
+  for (auto& c : s) c = char(rng());
+  return s;
+}
+
+void WriteFile(const std::filesystem::path& p, const std::string& data) {
+  std::filesystem::create_directories(p.parent_path());
+  std::ofstream(p, std::ios::binary) << data;
+}
+
+std::string ReadFile(const std::filesystem::path& p) {
+  std::ifstream f(p, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(f), {});
+}
+
+std::string AudioState(const std::string& name, const media::Ref& r) {
+  return "TRACK " + name + "\n<ITEM\n<SOURCE WAVE\nFILE \"" + media::FormatRef(r) + "\"\n>\n>\n";
+}
+
+// Media (M5): hashing, piecewise and resumed uploads, downloads into the session folder.
+void MediaScenario(const ServerUrl& url, const std::string& session) {
+  namespace fs = std::filesystem;
+  const fs::path tmp = fs::temp_directory_path() / ("reacollab-media-" + session);
+  fs::remove_all(tmp);
+  const std::string kA = "{00000000-0000-0000-0000-0000000000A2}";
+  const std::string kB = "{00000000-0000-0000-0000-0000000000B2}";
+  SessionClient::Timing timing;
+  SyncEngine::Timing st;
+  st.debounce = 0.05;
+  SyncPeer alice(timing, st, url.http), bob(timing, st, url.http);
+  net::MediaLibrary aliceMedia, bobMedia;
+  aliceMedia.SetRoot((tmp / "alice").string());
+  bobMedia.SetRoot((tmp / "bob").string());
+  aliceMedia.SetPieceSize(1 << 20);  // several pieces per file
+  for (auto [p, m] : {std::pair{&alice, &aliceMedia}, std::pair{&bob, &bobMedia}}) {
+    p->media = m;
+    p->session = session;
+    p->engine.SetMedia(m);
+  }
+  alice.project.tracks = {{kA, 0, "TRACK A\n"}};
+  alice.client.Connect({url.ws, session, "Alice", "pw", "", /*create=*/true});
+  EXPECT(WaitSync({&alice}, [&] { return alice.Settled() && alice.engine.Seq() >= 5; }));
+  bob.client.Connect({url.ws, session, "Bob", "pw"});
+  EXPECT(WaitSync({&alice, &bob}, [&] { return bob.Settled(); }));
+
+  // Alice's recording: hashed in the background, then referenced by its content.
+  const std::string take = RandomBytes(3 * (1 << 20) + 123, 1);
+  const fs::path takePath = tmp / "alice" / "Audio" / "take 1.wav";
+  WriteFile(takePath, take);
+  bool pending = false;
+  EXPECT(!aliceMedia.RefForPath(takePath.string(), pending) && pending);
+  std::optional<media::Ref> ref;
+  EXPECT(WaitSync({&alice}, [&] { return (ref = aliceMedia.RefForPath(takePath.string(), pending)).has_value(); }));
+  EXPECT(ref && ref->hash == Sha256Hex(take) && ref->fileName == "take 1.wav");
+  EXPECT(!aliceMedia.RefForPath((tmp / "nope.wav").string(), pending) && !pending);
+  if (!ref) return;
+
+  alice.project.Edit(kA, AudioState("A", *ref));
+  const fs::path bobCopy = tmp / "bob" / session / "media" / ref->hash / "take 1.wav";
+  EXPECT(WaitSync({&alice, &bob}, [&] {
+    return bob.project.State(kA) == AudioState("A", *ref) && bob.engine.MediaDownloads() == 0 && bob.Settled();
+  }, 20));
+  EXPECT(ReadFile(bobCopy) == take);
+  EXPECT(bobMedia.HasLocal(ref->hash));
+  EXPECT(bobMedia.LocalPath(*ref) == bobCopy.string());
+  EXPECT(aliceMedia.LocalPath(*ref) == takePath.string());  // the host keeps using the original
+  // Alice deletes her file: the reference stays (Bob still has it), it does not become a path.
+  {
+    const std::string keep = ReadFile(takePath);
+    fs::remove(takePath);
+    pending = true;
+    EXPECT(aliceMedia.RefForPath(takePath.string(), pending) == ref && !pending);
+    WriteFile(takePath, keep);
+  }
+
+  // A second file whose upload was interrupted after the first piece, and whose download
+  // was interrupted, too: both continue where they stopped.
+  const std::string second = RandomBytes(2 * (1 << 20) + 7, 2);
+  const fs::path secondPath = tmp / "alice" / "Audio" / "second.wav";
+  WriteFile(secondPath, second);
+  const std::string h2 = Sha256Hex(second);
+  {
+    ix::HttpClient http(false);
+    auto args = http.createRequest(url.http + "/blobs/" + h2, ix::HttpClient::kPut);
+    args->extraHeaders["Authorization"] = "Bearer " + alice.client.Token();
+    args->extraHeaders["Content-Range"] = "bytes 0-999999/" + std::to_string(second.size());
+    args->compress = false;
+    auto r = http.request(url.http + "/blobs/" + h2, ix::HttpClient::kPut, second.substr(0, 1000000), args);
+    EXPECT(r && r->statusCode == 202);
+  }
+  const fs::path secondCopy = tmp / "bob" / session / "media" / h2 / "second.wav";
+  WriteFile(secondCopy.string() + ".part", second.substr(0, 500000));
+  std::optional<media::Ref> ref2;
+  EXPECT(WaitSync({&alice}, [&] { return (ref2 = aliceMedia.RefForPath(secondPath.string(), pending)).has_value(); }));
+  if (!ref2) return;
+  bob.client.SetSelectedTracks({kB});  // unrelated; Bob stays busy elsewhere
+  alice.project.Edit(kA, AudioState("A", *ref) + AudioState("A2", *ref2));
+  EXPECT(WaitSync({&alice, &bob}, [&] { return bob.engine.MediaDownloads() == 0 && bob.project.State(kA).find(h2) != std::string::npos && bob.Settled(); }, 20));
+  EXPECT(ReadFile(secondCopy) == second);
+  EXPECT(!fs::exists(secondCopy.string() + ".part"));
+
+  bob.client.Disconnect();
+  alice.client.Disconnect();
+  fs::remove_all(tmp);
+}
+
 }  // namespace
 
 int main() {
@@ -245,6 +365,7 @@ int main() {
   alice.client.Disconnect();
 
   SyncScenario(*url, session + "-sync");
+  MediaScenario(*url, session + "-media");
 
   std::printf("%s\n", g_failures == 0 ? "net test passed" : "net test FAILED");
   return g_failures == 0 ? 0 : 1;

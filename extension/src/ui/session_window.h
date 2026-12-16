@@ -26,6 +26,7 @@ class SessionWindow {
   void DrawConnectForm();
   void DrawSession();
   void DrawDeferMode();
+  void DrawMediaProgress();
 
   plugin::App& app_;
   bool open_ = false;
@@ -36,6 +37,7 @@ class SessionWindow {
   std::array<char, 128> session_{};
   std::array<char, 128> userName_{};
   std::array<char, 128> password_{};
+  std::array<char, 1024> mediaFolder_{};
   bool create_ = false;
   std::string formError_;
 };

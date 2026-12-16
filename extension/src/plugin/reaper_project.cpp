@@ -107,8 +107,31 @@ std::string ReaperProject::ReadChunk(MediaTrack* tr) {
   }
 }
 
+// Folder of the project file, or the recording path of an unsaved project: what relative
+// media paths are relative to.
+std::string ReaperProject::ProjectDir() {
+  char buf[4096] = {};
+  EnumProjects(-1, buf, int(sizeof buf));
+  std::string p = buf;
+  if (const size_t slash = p.find_last_of("/\\"); !p.empty() && slash != std::string::npos) return p.substr(0, slash);
+  buf[0] = 0;
+  GetProjectPath(buf, int(sizeof buf));
+  return buf;
+}
+
 std::map<std::string, LocalObject> ReaperProject::ReadAll() {
   std::map<std::string, LocalObject> out;
+  const std::string projectDir = ProjectDir();
+  bool incomplete = false;
+  const chunk::PathToRef pathToRef = [&](const std::string& path) -> std::optional<media::Ref> {
+    const bool absolute = (!path.empty() && (path[0] == '/' || path[0] == '\\')) ||
+                          (path.size() > 2 && path[1] == ':' && (path[2] == '\\' || path[2] == '/'));
+    const std::string full = absolute || projectDir.empty() ? path : projectDir + "/" + path;
+    bool pending = false;
+    auto ref = media_.RefForPath(full, pending);
+    if (pending) incomplete = true;
+    return ref;
+  };
   const auto tracks = Tracks();
   std::vector<std::string> guids;
   guids.reserve(tracks.size());
@@ -121,7 +144,9 @@ std::map<std::string, LocalObject> ReaperProject::ReadAll() {
   std::vector<state::TrackListEntry> list;
   for (size_t i = 0; i < tracks.size(); ++i) {
     const ObjectRef ref = ObjectRef::Track(guids[i]);
-    out[ref.Key()] = {ref, chunk::Normalize(ReadChunk(tracks[i]), chunk::Kind::Track, indexToGuid)};
+    incomplete = false;
+    std::string st = chunk::Normalize(ReadChunk(tracks[i]), chunk::Kind::Track, indexToGuid, pathToRef);
+    out[ref.Key()] = {ref, std::move(st), incomplete};
     list.push_back({guids[i], int(GetMediaTrackInfo_Value(tracks[i], "I_FOLDERDEPTH"))});
   }
   auto put = [&](const char* type, std::string st) {
@@ -188,7 +213,8 @@ void ReaperProject::Apply(const std::vector<Change>& changes) {
         if (guids[i] == g) return int(i);
       return std::nullopt;
     };
-    const std::string raw = chunk::Denormalize(*c.state, chunk::Kind::Track, ReadChunk(tr), guidToIndex);
+    const std::string raw = chunk::Denormalize(*c.state, chunk::Kind::Track, ReadChunk(tr), guidToIndex,
+                                               [&](const media::Ref& r) { return media_.LocalPath(r); });
     SetTrackStateChunk(tr, raw.c_str(), false);
   }
 

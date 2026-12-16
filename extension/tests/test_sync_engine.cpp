@@ -639,3 +639,131 @@ TEST_CASE("sync: a track added here while a remote track list is applied is stil
   CHECK(f.OpFor(sub, "tracklist", "tracklist")["kind"] == "edit");
   CHECK(f.OpFor(sub, "tracklist", "tracklist")["before_hash"] == Sha256Hex(tl));
 }
+
+// ---------------------------------------------------------------------------
+// Media (M5)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct FakeMedia : reacollab::MediaTransfer {
+  std::vector<std::string> uploads;
+  std::vector<reacollab::media::Ref> downloads;
+  std::set<std::string> local;
+  void Upload(const std::string& hash) override { uploads.push_back(hash); }
+  void Download(const reacollab::media::Ref& ref) override { downloads.push_back(ref); }
+  bool HasLocal(const std::string& hash) override { return local.count(hash) > 0; }
+};
+
+const std::string kM1(64, '1');
+const std::string kM2(64, '2');
+
+std::string WithMedia(const std::string& name, const std::string& hash, const std::string& file) {
+  return "TRACK " + name + "\n<ITEM\n<SOURCE WAVE\nFILE \"media/" + hash + "/" + file + "\"\n>\n>\n";
+}
+
+}  // namespace
+
+TEST_CASE("media: new media is uploaded before the transaction that uses it") {
+  Fixture f;
+  FakeMedia media;
+  f.engine.SetMedia(&media);
+  f.PublishedHost();
+  const std::string st = WithMedia("A", kM1, "a.wav");
+  f.project.Edit(kA, st);
+  f.Tick();
+  f.Tick();
+  CHECK(media.uploads == std::vector<std::string>{kM1});
+  CHECK(f.t.Take("op.submit").empty());
+  CHECK(f.engine.StatusText() == "Uploading media (1 file)…");
+  f.engine.OnMediaUploaded(kM1, true);
+  auto sub = f.AckSubmit(7);
+  CHECK(sub["ops"].size() == 1 && sub["ops"][0]["media_refs"] == json::array({kM1}));
+  f.Tick();
+  // Known to be on the server now: no second upload.
+  f.project.Edit(kA, st + "VOL 0.5\n");
+  f.Tick();
+  f.Tick();
+  CHECK(media.uploads.size() == 1);
+  f.AckSubmit(8);
+}
+
+TEST_CASE("media: a failed upload is retried, missing_media uploads again") {
+  Fixture f;
+  FakeMedia media;
+  f.engine.SetMedia(&media);
+  f.PublishedHost();
+  f.project.Edit(kA, WithMedia("A", kM1, "a.wav"));
+  f.Tick();
+  f.Tick();
+  f.engine.OnMediaUploaded(kM1, false);
+  CHECK(Told(f, "media file failed"));
+  f.Tick();
+  CHECK(media.uploads.size() == 1);  // waits a bit
+  f.Tick(12);
+  f.Tick();
+  f.GrantLocks();  // the implicit lock ran out meanwhile
+  f.Tick();
+  CHECK(media.uploads.size() == 2);
+  f.engine.OnMediaUploaded(kM1, true);
+  auto subs = f.t.Take("op.submit");
+  CHECK(subs.size() == 1);
+  if (subs.empty()) return;
+  f.Server({{"type", "op.reject"}, {"id", subs.at(0)["id"]}, {"v", 1}, {"tx_id", subs.at(0)["tx_id"]},
+            {"reason", "missing_media"}, {"missing", json::array({kM1})}});
+  f.Tick(3);
+  f.Tick();
+  f.GrantLocks();
+  f.Tick();
+  CHECK(media.uploads.size() == 3);
+}
+
+TEST_CASE("media: states are not sent while their media is being hashed") {
+  Fixture f;
+  FakeMedia media;
+  f.engine.SetMedia(&media);
+  f.PublishedHost();
+  f.project.incomplete.insert(kA);
+  f.project.Edit(kA, "TRACK A with a new recording\n");
+  f.Tick();
+  f.Tick();
+  f.Tick();
+  CHECK(f.t.Take("op.submit").empty());
+  f.project.incomplete.clear();
+  f.Tick(0.6);
+  CHECK(f.t.Take("op.submit").size() == 1);
+}
+
+TEST_CASE("media: incoming media is downloaded; the track is applied again when it is there") {
+  Fixture f;
+  FakeMedia media;
+  media.local.insert(kM2);  // already here: no download
+  f.engine.SetMedia(&media);
+  f.PublishedHost();
+  LockChanged(f, kB, "other");
+  const std::string st = WithMedia("B", kM1, "b.wav") + WithMedia("B2", kM2, "c.wav");
+  f.Broadcast(7, "track", kB, "edit", "TRACK B v1\n", st);
+  f.Tick();
+  CHECK(f.project.State(kB) == st);  // applied without waiting (offline until downloaded)
+  CHECK(media.downloads.size() == 1 && media.downloads[0] == (reacollab::media::Ref{kM1, "b.wav"}));
+  CHECK(f.engine.StatusText() == "Downloading media (1 file)…");
+  const int applies = f.project.applies;
+  f.engine.SetTransport(true, false);  // refreshing waits for playback to stop, too
+  media.local.insert(kM1);
+  f.engine.OnMediaReady(kM1);
+  f.Tick();
+  CHECK(f.project.applies == applies);
+  f.engine.SetTransport(false, false);
+  f.Tick();
+  CHECK(f.project.applies == applies + 1);
+  CHECK(f.project.State(kB) == st);
+  CHECK(f.engine.StatusText() == "In sync");
+  f.Tick();
+  f.Tick();
+  CHECK(f.t.Take("lock.request").empty());
+  CHECK(f.t.Take("op.submit").empty());
+  // Also as part of another object's state later: nothing is downloaded twice.
+  f.Broadcast(8, "track", kB, "edit", st, st + "VOL 1\n");
+  f.Tick();
+  CHECK(media.downloads.size() == 1);
+}

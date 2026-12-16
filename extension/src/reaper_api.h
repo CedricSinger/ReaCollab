@@ -16,14 +16,17 @@
 #define REAPERAPI_WANT_DeleteTempoTimeSigMarker
 #define REAPERAPI_WANT_DeleteTrack
 #define REAPERAPI_WANT_EnumProjectMarkers3
+#define REAPERAPI_WANT_EnumProjects
 #define REAPERAPI_WANT_GetAppVersion
 #define REAPERAPI_WANT_GetCursorPosition
 #define REAPERAPI_WANT_GetExtState
 #define REAPERAPI_WANT_GetMasterTrack
 #define REAPERAPI_WANT_GetMediaTrackInfo_Value
 #define REAPERAPI_WANT_GetPlayState
+#define REAPERAPI_WANT_GetProjectPath
 #define REAPERAPI_WANT_GetProjectStateChangeCount
 #define REAPERAPI_WANT_GetProjectTimeSignature2
+#define REAPERAPI_WANT_GetResourcePath
 #define REAPERAPI_WANT_GetSelectedTrack
 #define REAPERAPI_WANT_GetSetMediaTrackInfo_String
 #define REAPERAPI_WANT_GetTempoTimeSigMarker

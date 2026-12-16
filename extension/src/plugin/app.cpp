@@ -59,6 +59,8 @@ void Settings::Load() {
   userName = ExtState("user_name");
   create = ExtState("create") == "1";
   deferMode = ParseDeferMode(ExtState("defer_mode")).value_or(SyncEngine::DeferMode::Always);
+  mediaFolder = ExtState("media_folder");
+  if (mediaFolder.empty()) mediaFolder = std::string(GetResourcePath()) + "/ReaCollab";
   if (server.empty()) server = "localhost:8740";
 }
 
@@ -67,6 +69,7 @@ void Settings::Save() const {
   SetExtState(kExtSection, "session", session.c_str(), true);
   SetExtState(kExtSection, "user_name", userName.c_str(), true);
   SetExtState(kExtSection, "create", create ? "1" : "0", true);
+  SetExtState(kExtSection, "media_folder", mediaFolder.c_str(), true);
 }
 
 // ---------------------------------------------------------------------------
@@ -74,8 +77,11 @@ void Settings::Save() const {
 // ---------------------------------------------------------------------------
 
 App::App()
-    : client_(transport_, MonotonicSeconds), engine_(client_, project_, blobs_, MonotonicSeconds) {
+    : client_(transport_, MonotonicSeconds),
+      project_(media_),
+      engine_(client_, project_, blobs_, MonotonicSeconds) {
   client_.SetListener(&engine_);
+  engine_.SetMedia(&media_);
 }
 
 App::~App() = default;
@@ -152,11 +158,14 @@ void App::Tick() {
   if (client_.Token() != blobToken_) {
     blobToken_ = client_.Token();
     blobs_.Configure(httpBase_, blobToken_);
+    media_.Configure(httpBase_, blobToken_, settings_.session);
   }
   blobs_.Poll(engine_);
+  media_.Poll(engine_);
   SyncProjectState(now);
   const int play = GetPlayState();  // &1 playing, &2 paused, &4 recording
   engine_.SetTransport((play & 1) && !(play & 2), (play & 4) != 0);
+  media_.SetHashingAllowed((play & 4) == 0);  // recorded files are still being written
   client_.Tick();
   engine_.Tick();
   window_->Frame();
@@ -183,6 +192,7 @@ std::string App::Connect(const Settings& s) {
   if (s.session.empty()) return "Enter a session name";
   if (s.userName.empty()) return "Enter your name";
   if (s.password.empty()) return "Enter the session password";
+  if (s.mediaFolder.empty()) return "Choose a folder for media files";
 
   settings_ = s;
   settings_.Save();
@@ -198,6 +208,8 @@ std::string App::Connect(const Settings& s) {
   projectDirty_ = true;
   httpBase_ = url->http;
   blobs_.Configure(httpBase_, client_.Token());
+  media_.SetRoot(s.mediaFolder);
+  media_.Configure(httpBase_, client_.Token(), s.session);
   client_.Connect(p);
   return "";
 }
@@ -249,6 +261,15 @@ std::string App::StatusJson() const {
                {"deferring", engine_.Deferring()},
                {"defer_mode", ToString(engine_.GetDeferMode())},
                {"busy", engine_.Busy()}};
+  const auto mp = media_.Progress();
+  j["media"] = {{"folder", media_.Root()},
+                {"uploads", mp.uploads},
+                {"downloads", mp.downloads},
+                {"hashing", mp.hashing},
+                {"current", mp.current},
+                {"current_upload", mp.currentUpload},
+                {"current_done", mp.currentDone},
+                {"current_total", mp.currentTotal}};
   json users = json::array();
   for (const auto& u : client_.Users())
     users.push_back({{"id", u.id}, {"name", u.name}, {"color", u.color}, {"online", u.online}});

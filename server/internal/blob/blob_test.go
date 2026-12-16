@@ -3,12 +3,14 @@ package blob
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func newStore(t *testing.T, max int64) *Store {
@@ -113,5 +115,137 @@ func TestHTTP(t *testing.T) {
 	}
 	if r := do("GET", "tok", "/blobs/"+HashBytes([]byte("nope")), nil, nil); r.StatusCode != 404 {
 		t.Fatalf("missing: %d", r.StatusCode)
+	}
+}
+
+func TestPutRangeResumes(t *testing.T) {
+	s := newStore(t, 1024)
+	data := []byte("the quick brown fox jumps over the lazy dog")
+	hash := HashBytes(data)
+	total := int64(len(data))
+
+	stored, complete, _, err := s.PutRange("demo", hash, 0, total, bytes.NewReader(data[:10]))
+	if err != nil || complete || stored != 10 {
+		t.Fatalf("first piece: %d %v %v", stored, complete, err)
+	}
+	if s.Has("demo", hash) || s.PartialSize("demo", hash) != 10 {
+		t.Fatal("partial upload must not be visible as a blob")
+	}
+	// A piece at the wrong offset is refused and says where to continue.
+	if stored, _, _, err := s.PutRange("demo", hash, 20, total, bytes.NewReader(data[20:30])); !errors.Is(err, ErrBadOffset) || stored != 10 {
+		t.Fatalf("wrong offset: %d %v", stored, err)
+	}
+	// An interrupted piece keeps what arrived.
+	if stored, _, _, err := s.PutRange("demo", hash, 10, total, io.MultiReader(bytes.NewReader(data[10:15]), errReader{})); err == nil || stored != 15 {
+		t.Fatalf("interrupted: %d %v", stored, err)
+	}
+	stored, complete, created, err := s.PutRange("demo", hash, 15, total, bytes.NewReader(data[15:]))
+	if err != nil || !complete || !created || stored != total {
+		t.Fatalf("last piece: %d %v %v %v", stored, complete, created, err)
+	}
+	if got, _ := s.ReadAll("demo", hash); !bytes.Equal(got, data) {
+		t.Fatalf("content: %q", got)
+	}
+	if s.PartialSize("demo", hash) != 0 {
+		t.Fatal("partial file left behind")
+	}
+	// Uploading an existing blob again completes at once.
+	if _, complete, created, err := s.PutRange("demo", hash, 0, total, bytes.NewReader(data[:5])); err != nil || !complete || created {
+		t.Fatalf("existing: %v %v %v", complete, created, err)
+	}
+}
+
+func TestPutRangeRejects(t *testing.T) {
+	s := newStore(t, 16)
+	data := []byte("0123456789")
+	hash := HashBytes(data)
+	if _, _, _, err := s.PutRange("demo", hash, 0, 17, bytes.NewReader(data)); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("too large: %v", err)
+	}
+	if _, _, _, err := s.PutRange("demo", hash, 0, 10, bytes.NewReader([]byte("abcdefghij"))); !errors.Is(err, ErrHashMismatch) {
+		t.Fatalf("mismatch: %v", err)
+	}
+	if s.PartialSize("demo", hash) != 0 {
+		t.Fatal("a mismatching upload must be discarded")
+	}
+}
+
+func TestCleanPartials(t *testing.T) {
+	s := newStore(t, 1024)
+	hash := HashBytes([]byte("0123456789"))
+	if _, _, _, err := s.PutRange("demo", hash, 0, 10, strings.NewReader("01234")); err != nil {
+		t.Fatal(err)
+	}
+	if n := s.CleanPartials(time.Hour); n != 0 {
+		t.Fatalf("fresh part removed: %d", n)
+	}
+	if n := s.CleanPartials(-time.Second); n != 1 || s.PartialSize("demo", hash) != 0 {
+		t.Fatalf("stale part kept: %d", n)
+	}
+}
+
+type errReader struct{}
+
+func (errReader) Read([]byte) (int, error) { return 0, errors.New("connection reset") }
+
+func TestHTTPRangeUpload(t *testing.T) {
+	s := newStore(t, 1024)
+	h := &Handler{Store: s, Auth: fakeAuth{"tok": "demo"}, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	mux := http.NewServeMux()
+	h.Register(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	data := []byte("0123456789abcdefghij")
+	hash := HashBytes(data)
+	put := func(first, last int) *http.Response {
+		req, _ := http.NewRequest("PUT", srv.URL+"/blobs/"+hash, bytes.NewReader(data[first:last+1]))
+		req.Header.Set("Authorization", "Bearer tok")
+		req.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", first, last, len(data)))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp
+	}
+	head := func() *http.Response {
+		req, _ := http.NewRequest("HEAD", srv.URL+"/blobs/"+hash, nil)
+		req.Header.Set("Authorization", "Bearer tok")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp
+	}
+
+	if r := put(0, 7); r.StatusCode != 202 || r.Header.Get(UploadOffsetHeader) != "8" {
+		t.Fatalf("first: %d %q", r.StatusCode, r.Header.Get(UploadOffsetHeader))
+	}
+	if r := head(); r.StatusCode != 404 || r.Header.Get(UploadOffsetHeader) != "8" {
+		t.Fatalf("head while partial: %d %q", r.StatusCode, r.Header.Get(UploadOffsetHeader))
+	}
+	if r := put(12, 19); r.StatusCode != 409 || r.Header.Get(UploadOffsetHeader) != "8" {
+		t.Fatalf("gap: %d %q", r.StatusCode, r.Header.Get(UploadOffsetHeader))
+	}
+	if r := put(8, 19); r.StatusCode != 201 {
+		t.Fatalf("last: %d", r.StatusCode)
+	}
+	if r := head(); r.StatusCode != 200 || r.ContentLength != int64(len(data)) {
+		t.Fatalf("head: %d %d", r.StatusCode, r.ContentLength)
+	}
+	for _, cr := range []string{"bytes 5-2/20", "bytes 0-20/20", "items 0-1/2", "bytes 0-1"} {
+		req, _ := http.NewRequest("PUT", srv.URL+"/blobs/"+hash, strings.NewReader("ab"))
+		req.Header.Set("Authorization", "Bearer tok")
+		req.Header.Set("Content-Range", cr)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 400 {
+			t.Fatalf("%q: %d", cr, resp.StatusCode)
+		}
 	}
 }

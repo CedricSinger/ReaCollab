@@ -72,6 +72,9 @@ void SyncEngine::Reset() {
   seq_ = -1;
   ownSeqs_.clear();
   catchUp_ = false;
+  mediaOnServer_.clear();
+  downloading_.clear();
+  refresh_.clear();
   incoming_.clear();
   held_.clear();
   fetched_.clear();
@@ -236,6 +239,7 @@ void SyncEngine::Tick() {
   }
   if (phase_ == Phase::WaitingForHost && ServerHasProject() && incoming_.empty()) phase_ = Phase::Ready;
   if (phase_ != Phase::Ready) return;
+  if (!refresh_.empty() && incoming_.empty() && !Deferring()) RefreshMedia();
 
   const int count = project_.ChangeCount();
   if (count != lastCount_) {
@@ -488,6 +492,7 @@ void SyncEngine::ApplyAndRecord(std::vector<Change> changes, const std::map<std:
   }
 
   if (project_.ChangeCount() != lastCount_) dirty_ = true;  // user edits not seen yet
+  FetchMedia(changes);
   project_.Apply(changes);
   const auto after = project_.ReadAll();
   lastCount_ = project_.ChangeCount();
@@ -575,6 +580,15 @@ void SyncEngine::Detect() {
     }
   }
 
+  // A new media file is still being hashed (or recording is still running): its state is
+  // not final yet. Look again shortly.
+  for (const auto& key : changed)
+    if (auto it = local.find(key); it != local.end() && it->second.incomplete) {
+      dirty_ = true;
+      holdUntil_ = clock_() + timing_.mediaWait;
+      return;
+    }
+
   // Who may change what: objects held by someone else are reverted (with everything
   // tied to them); objects nobody holds are locked first.
   std::set<std::string> denied, missing;
@@ -627,6 +641,7 @@ void SyncEngine::Detect() {
       op.kind = serverHash ? "edit" : "create";
       op.afterHash = hashes[key];
       op.afterState = local.at(key).state;
+      for (const auto& [h, name] : chunk::MediaRefs(*op.afterState)) op.mediaRefs.push_back(h);
     }
     out.ops.push_back(std::move(op));
   }
@@ -711,8 +726,15 @@ void SyncEngine::Submit(Outgoing out) {
   for (const auto& op : out.ops)
     if (op.afterState && !SendsInline(*op.afterState) && out.uploads.insert(*op.afterHash).second)
       blobs_.Store(*op.afterHash, *op.afterState);
+  // Media must be on the server before the transaction (otherwise: missing_media).
+  if (media_)
+    for (const auto& op : out.ops)
+      for (const auto& h : op.mediaRefs)
+        if (!mediaOnServer_.count(h)) out.mediaUploads.insert(h);
   outgoing_ = std::move(out);
-  if (outgoing_->uploads.empty()) SendOutgoing();
+  const auto media = outgoing_->mediaUploads;
+  for (const auto& h : media) media_->Upload(h);
+  if (outgoing_->uploads.empty() && outgoing_->mediaUploads.empty()) SendOutgoing();
 }
 
 void SyncEngine::SendOutgoing() {
@@ -734,8 +756,65 @@ void SyncEngine::OnBlobStored(const std::string& hash, bool ok) {
     return;
   }
   outgoing_->uploads.erase(hash);
-  if (outgoing_->uploads.empty()) SendOutgoing();
+  if (outgoing_->uploads.empty() && outgoing_->mediaUploads.empty()) SendOutgoing();
 }
+
+void SyncEngine::OnMediaUploaded(const std::string& hash, bool ok) {
+  if (ok) mediaOnServer_.insert(hash);
+  if (!outgoing_ || outgoing_->sent || !outgoing_->mediaUploads.count(hash)) return;
+  if (!ok) {
+    Tell({}, "Uploading a media file failed; trying again shortly.");
+    outgoing_.reset();
+    dirty_ = true;
+    holdUntil_ = clock_() + 5 * timing_.retryDelay;
+    return;
+  }
+  outgoing_->mediaUploads.erase(hash);
+  if (outgoing_->uploads.empty() && outgoing_->mediaUploads.empty()) SendOutgoing();
+}
+
+void SyncEngine::OnMediaReady(const std::string& hash) {
+  if (!downloading_.erase(hash)) return;
+  for (const auto& [key, o] : objs_)
+    if (o.serverState && o.serverState->find(hash) != std::string::npos) refresh_.insert(key);
+}
+
+// Objects whose media arrived after they were applied show it as offline: apply them again
+// (REAPER opens the file then). Objects with unsent local edits wait until those are sent.
+void SyncEngine::RefreshMedia() {
+  const auto local = project_.ReadAll();
+  std::vector<Change> changes;
+  for (auto it = refresh_.begin(); it != refresh_.end();) {
+    const ObjInfo* o = FindObj(*it);
+    auto lo = local.find(*it);
+    if (!o || !o->serverState || lo == local.end()) {
+      it = refresh_.erase(it);  // gone in the meantime
+    } else if (Sha256Hex(lo->second.state) != o->localBase) {
+      ++it;
+    } else {
+      changes.push_back({o->ref, o->serverState});
+      it = refresh_.erase(it);
+    }
+  }
+  ApplyAndRecord(changes, local);
+}
+
+// Called with states from the server (applied, reverted to or refreshed): their media is on
+// the server; get what is missing here.
+void SyncEngine::FetchMedia(const std::vector<Change>& applied) {
+  for (const auto& c : applied) {
+    if (!c.state) continue;
+    for (const auto& [h, name] : chunk::MediaRefs(*c.state)) {
+      mediaOnServer_.insert(h);
+      if (media_ && !downloading_.count(h) && !media_->HasLocal(h)) {
+        downloading_.insert(h);
+        media_->Download({h, name});
+      }
+    }
+  }
+}
+
+size_t SyncEngine::MediaUploads() const { return outgoing_ ? outgoing_->mediaUploads.size() : 0; }
 
 void SyncEngine::HandleAck(const proto::OpAck& ack) {
   for (const auto& op : outgoing_->ops) {
@@ -743,6 +822,7 @@ void SyncEngine::HandleAck(const proto::OpAck& ack) {
     o.serverHash = op.afterHash;
     o.serverState = op.afterHash ? op.afterState : std::nullopt;
     o.localBase = op.afterHash;
+    mediaOnServer_.insert(op.mediaRefs.begin(), op.mediaRefs.end());
     client_.KeepLock(op.object);
   }
   ownSeqs_.insert(ack.seqs.begin(), ack.seqs.end());
@@ -758,6 +838,10 @@ void SyncEngine::HandleReject(const proto::OpReject& r) {
   holdUntil_ = clock_() + timing_.retryDelay;
 
   if (r.reason == "missing_state") return;  // detect and send again
+  if (r.reason == "missing_media") {  // the server lost it (or we were wrong): upload again
+    for (const auto& h : r.missing) mediaOnServer_.erase(h);
+    return;
+  }
 
   std::map<std::string, ObjectRef> what;
   for (const auto& op : out.ops) what[op.object.Key()] = op.object;
@@ -807,7 +891,12 @@ std::string SyncEngine::StatusText() const {
         return std::to_string(n) + (n == 1 ? " change waits" : " changes wait") + " for playback to stop";
       }
       if (!incoming_.empty()) return "Applying changes…";
+      if (const size_t n = MediaUploads(); n > 0 && outgoing_ && !outgoing_->sent)
+        return "Uploading media (" + std::to_string(n) + (n == 1 ? " file)…" : " files)…");
       if (Busy()) return "Sending changes…";
+      if (!downloading_.empty())
+        return "Downloading media (" + std::to_string(downloading_.size()) +
+               (downloading_.size() == 1 ? " file)…" : " files)…");
       return "In sync";
   }
   return {};

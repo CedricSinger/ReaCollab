@@ -2,7 +2,7 @@
 
 Real-time collaboration for [REAPER](https://www.reaper.fm/): several people work remotely on the same REAPER project, and changes sync live.
 
-> **Status:** early development. Project changes sync live between participants (M3): tracks, items, FX, envelopes, sends, the track list, tempo map and markers. Changes from others wait while you play or record (M4). Audio files are not transferred yet (M5). Good for testing, not for real sessions yet. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and roadmap.
+> **Status:** early development. Project changes sync live between participants (M3): tracks, items, FX, envelopes, sends, the track list, tempo map and markers. Changes from others wait while you play or record (M4). Audio files are transferred (M5). Good for testing, not for real sessions yet. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and roadmap.
 
 ## Components
 
@@ -32,15 +32,17 @@ The network test (`reacollab_net_test`) is skipped unless a server is running an
 ## Using it
 
 1. Start a server (see below) somewhere everyone can reach.
-2. **Host:** open the project to share, run **ReaCollab: Show window**, enter the server address (`host`, `host:port` or a `ws://` / `wss://` URL; the default port is 8740), a session name, your name and a password, tick **Create session (I am the host)** and connect. Your project becomes the session's content.
-3. **Everyone else:** open a **new, empty project tab**, then connect with the same session name and password (without ticking "Create session"). Joining replaces the tracks, tempo map and markers of the open project with the session's.
+2. **Host:** open the project to share, run **ReaCollab: Show window**, enter the server address (`host`, `host:port` or a `ws://` / `wss://` URL; the default port is 8740), a session name, your name and a password, tick **Create session (I am the host)** and connect. Your project becomes the session's content; its audio files are uploaded first (the window shows the progress).
+3. **Everyone else:** open a **new, empty project tab**, then connect with the same session name and password (without ticking "Create session"). Joining replaces the tracks, tempo map and markers of the open project with the session's. Audio files are downloaded into the **Media folder** (default: `ReaCollab` in REAPER's resource folder); until a file is there its items show as offline. Save the project wherever you like.
 4. Selecting a track locks it for you; the others see it as "being edited by" you. Deselected tracks are released after 2 seconds. Editing a track nobody holds (e.g. a fader in the mixer) locks it briefly as well. If you change a track someone else is editing, your change is undone and you get a notice.
 5. While you play or record, other people's changes wait and are applied when you stop (the window shows how many are waiting). Your own changes are sent right away. You can change this under **Hold others' changes**.
 
-Server, session and name are remembered; the password is not.
+6. Recorded and newly imported audio is uploaded automatically after recording stops; the others get it the same way.
+
+Server, session, name and media folder are remembered; the password is not.
 
 Current limitations:
-- Audio files are not transferred yet: audio items only play where the file exists at the same path (MIDI items, FX, envelopes etc. are fine).
+- File paths inside plugins (e.g. a sampler's sample) and the media of subprojects are not transferred.
 - The project's base time signature (Project Settings) is not synced; tempo/time signature markers are.
 
 ### Script API
@@ -51,7 +53,7 @@ The extension registers ReaScript functions (Lua, EEL, Python):
 |---|---|
 | `ReaCollab_Connect(server, session, userName, password, create)` | `""` on success, otherwise an error message |
 | `ReaCollab_Disconnect()` | nothing |
-| `ReaCollab_GetStatus()` | `connected` (bool), status JSON (state, session, seq, users, locks, notices, `sync`: phase, status, pending changes, whether changes are held back, defer mode) |
+| `ReaCollab_GetStatus()` | `connected` (bool), status JSON (state, session, seq, users, locks, notices, `sync`: phase, status, pending changes, whether changes are held back, defer mode; `media`: folder, transfers, progress) |
 
 ### Server
 

@@ -50,6 +50,7 @@ SessionWindow::SessionWindow(plugin::App& app) : app_(app) {
   Copy(server_, s.server);
   Copy(session_, s.session);
   Copy(userName_, s.userName);
+  Copy(mediaFolder_, s.mediaFolder);
   create_ = s.create;
 }
 
@@ -114,6 +115,7 @@ void SessionWindow::DrawConnectForm() {
   ImGui::InputText(ctx_, "Your name", userName_.data(), static_cast<int>(userName_.size()));
   ImGui::InputText(ctx_, "Password", password_.data(), static_cast<int>(password_.size()),
                    ImGui::InputTextFlags_Password);
+  ImGui::InputText(ctx_, "Media folder", mediaFolder_.data(), static_cast<int>(mediaFolder_.size()));
   ImGui::Checkbox(ctx_, "Create session (I am the host)", &create_);
   DrawDeferMode();
   ImGui::TextWrapped(ctx_, create_ ? "If the session is new, the open project becomes its content. If it "
@@ -128,6 +130,7 @@ void SessionWindow::DrawConnectForm() {
     s.userName = userName_.data();
     s.password = password_.data();
     s.create = create_;
+    s.mediaFolder = mediaFolder_.data();
     formError_ = app_.Connect(s);
   }
   if (!formError_.empty()) ImGui::TextColored(ctx_, kRed, formError_.c_str());
@@ -149,6 +152,8 @@ void SessionWindow::DrawSession() {
     else
       ImGui::TextDisabled(ctx_, sync.c_str());
   }
+
+  DrawMediaProgress();
 
   ImGui::SeparatorText(ctx_, "People");
   for (const auto& u : client.Users()) {
@@ -210,6 +215,21 @@ void SessionWindow::DrawSession() {
                                    : n.text;
       ImGui::TextWrapped(ctx_, text.c_str());
     }
+  }
+}
+
+// "Uploading guitar.wav: 45 % (2 more)"
+void SessionWindow::DrawMediaProgress() {
+  const auto p = app_.Media().Progress();
+  if (!p.current.empty()) {
+    const size_t queued = p.uploads + p.downloads;  // includes the running one
+    const size_t more = queued > 0 ? queued - 1 : 0;
+    std::string text = std::string(p.currentUpload ? "Uploading " : "Downloading ") + p.current;
+    if (p.currentTotal > 0) text += ": " + std::to_string(p.currentDone * 100 / p.currentTotal) + " %";
+    if (more > 0) text += " (" + std::to_string(more) + " more)";
+    ImGui::TextDisabled(ctx_, text.c_str());
+  } else if (p.hashing > 0) {
+    ImGui::TextDisabled(ctx_, ("Preparing " + std::to_string(p.hashing) + " media file(s)...").c_str());
   }
 }
 

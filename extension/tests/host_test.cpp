@@ -69,6 +69,14 @@ GUID* FakeGetTrackGUID(MediaTrack*) { return nullptr; }
 bool FakeGetTrackName(MediaTrack*, char* buf, int sz) { if (sz > 0) buf[0] = 0; return false; }
 void FakeGuidToString(const GUID*, char* dest) { dest[0] = 0; }
 int FakeGetPlayState() { return 0; }
+const char* FakeGetResourcePath() { return "/nonexistent/reaper-resources"; }
+ReaProject* FakeEnumProjects(int, char* fn, int sz) {
+  if (fn && sz > 0) fn[0] = 0;
+  return nullptr;
+}
+void FakeGetProjectPath(char* buf, int sz) {
+  if (buf && sz > 0) buf[0] = 0;
+}
 double FakeGetCursorPosition() { return 0; }
 std::map<std::string, std::string> g_extState;
 const char* FakeGetExtState(const char* section, const char* key) {
@@ -122,6 +130,9 @@ void* FakeGetFunc(const char* name) {
       {"GetTrackName", reinterpret_cast<void*>(&FakeGetTrackName)},
       {"guidToString", reinterpret_cast<void*>(&FakeGuidToString)},
       {"GetPlayState", reinterpret_cast<void*>(&FakeGetPlayState)},
+      {"GetResourcePath", reinterpret_cast<void*>(&FakeGetResourcePath)},
+      {"EnumProjects", reinterpret_cast<void*>(&FakeEnumProjects)},
+      {"GetProjectPath", reinterpret_cast<void*>(&FakeGetProjectPath)},
       {"GetCursorPosition", reinterpret_cast<void*>(&FakeGetCursorPosition)},
       {"GetExtState", reinterpret_cast<void*>(&FakeGetExtState)},
       {"SetExtState", reinterpret_cast<void*>(&FakeSetExtState)},

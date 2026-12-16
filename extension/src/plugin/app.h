@@ -28,6 +28,7 @@ struct Settings {
   std::string userName;
   std::string password;
   bool create = false;
+  std::string mediaFolder;  // downloads and the hash cache
   SyncEngine::DeferMode deferMode = SyncEngine::DeferMode::Always;  // saved on change
 
   void Load();
@@ -64,6 +65,7 @@ class App {
 
   SessionClient& Client() { return client_; }
   const SyncEngine& Sync() const { return engine_; }
+  const net::MediaLibrary& Media() const { return media_; }
   Settings& GetSettings() { return settings_; }
   std::vector<TrackRow> TrackRows() const;
   std::string StatusJson() const;
@@ -81,6 +83,7 @@ class App {
   Settings settings_;
   net::WsTransport transport_;
   SessionClient client_;
+  net::MediaLibrary media_;  // before project_ and engine_, which use it
   ReaperProject project_;
   net::BlobClient blobs_;
   SyncEngine engine_;

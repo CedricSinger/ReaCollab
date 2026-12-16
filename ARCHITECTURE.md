@@ -131,7 +131,7 @@ Write unit tests with real sample chunks (store under `extension/tests/fixtures/
 - Removed, not restored: `WNDRECT`, `SHOW`, `LASTSEL`, `DOCKED`, `FLOAT`, `FLOATPOS` in FX chains; `SEL` in items; `LANEHEIGHT` in envelopes; the selection flag of envelope points (`PT`, 6th field) is cleared and trailing default fields dropped.
 - Known noise: some plugins change their own state when their window opens (ReaEQ does). It syncs as a normal edit of the track.
 - `GetTrackStateChunk`→`SetTrackStateChunk`→`GetTrackStateChunk` does not always return the same text (plugins re-serialize their state). The client therefore keeps, per object, the hash of the local state read back after applying (`localBase`) and compares against that, not against the server's hash.
-- Media paths are **not** rewritten yet (needs media sync, M5): audio files must exist at the same path on every machine.
+- Media paths are rewritten since M5: `FILE` lines inside `<SOURCE` blocks (any nesting, e.g. `SECTION` sources) become `media/<sha256>/<file name>`; quoting follows REAPER (`"`, or `'`/`` ` `` when the name contains `"`), anything after the path on the line is kept. Paths of files that do not exist (and were never hashed) stay as they are.
 
 ### 5.3 Operations
 An **op** is a state-based change of one object. State-based (full snapshot of the object after the change) keeps ops idempotent and simple.
@@ -242,6 +242,7 @@ Lock state is shown in the ReaImGui panel (list of tracks with owner name/color)
 
 - **Create session (host):** user opens an existing project, chooses "Start session". The extension uploads all media and every object's state; server creates the session with `seq = 0` baseline.
 - **Join:** user enters server URL + session password. The client downloads the materialized state + media into a local folder `<CollabRoot>/<session-name>/` (configurable), builds a `.rpp` from it, and opens it. The local `.rpp` is only a cache; saving locally is allowed.
+  *(M5, changed)* No `.rpp` is generated: joining replaces the content of the open project (tracks, tempo map, markers; see §6) and the media goes to `<media folder>/<session>/media/`. Opening a new project tab first and saving it is up to the user. This avoids a second project-opening path and keeps project settings that are not synced yet (`project` object) under the user's control.
 - **Reconnect:** client sends `last_seq`. Server replies with ops since then, or a full snapshot if too far behind (> 1000 ops or log compacted).
 - **Presence:** each client broadcasts user name, color, play state, edit cursor position, selected tracks (for UI only).
 
@@ -254,6 +255,16 @@ Lock state is shown in the ReaImGui panel (list of tracks with owner name/color)
 - Recording: new files are uploaded after recording stops.
 - Never sync `.reapeaks` files; REAPER regenerates them.
 - Frozen tracks: the frozen audio is regular media and syncs the same way.
+
+*(M5)* Implementation notes (`net/media_library`, `core/media`, `core/sync_engine`):
+- **Hashing** runs on a background thread. Until a file is hashed, the track that uses it is marked incomplete and nothing is sent (the engine looks again every 0.5 s). Results are cached by path, size and modification time, also on disk (`<media folder>/hash-cache.tsv`), so a restart does not hash everything again. While recording nothing is hashed (the files are still being written); recorded files are hashed and uploaded once recording stops.
+- **Upload before submit:** the engine lists every media hash of an op's state in `media_refs` and uploads those not known to be on the server before sending the transaction (the server rejects `missing_media` otherwise; on that reject the client uploads again). Hashes are known to be on the server once they were in a committed op (ours or anyone's).
+- **Transfers** run one after another on a second thread, streamed (no file is held in memory) and resumable: uploads go in 32 MiB pieces with `Content-Range` (see [docs/protocol.md](docs/protocol.md)), `HEAD` tells where an interrupted upload continues; downloads go to `<file>.part` and continue with `Range`. Downloads are verified (SHA-256) before they are renamed into place. Failures are retried with backoff (2 s … 60 s).
+- **Paths on the receiving side:** a reference maps to a local file with that content if this machine has one (the host keeps using its own files), otherwise to `<media folder>/<session>/media/<sha256>/<file name>`. A path of that shape is recognized as a reference without hashing, also while the download is still running. File and folder names are made safe for all platforms (reserved characters, device names).
+- **Offline until downloaded:** states are applied without waiting for their media (the items show as offline); when a download finishes, the objects using it are applied again (not during playback, and not while they have unsent local edits).
+- If a hashed file disappears locally, its reference stays in the state (others still have the file).
+- Media folder: setting in the session window, default `<REAPER resource path>/ReaCollab`.
+- Not handled: file paths inside plugin states (e.g. samplers like ReaSamplOmatic5000 store their sample path in the plugin state) and the media of subprojects (an `.rpp` source syncs as one file, not the files it uses).
 
 ---
 

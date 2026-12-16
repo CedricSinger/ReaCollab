@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "core/media.h"
 #include "core/protocol.h"
 #include "core/session_client.h"
 
@@ -26,7 +27,8 @@ namespace reacollab {
 
 struct LocalObject {
   proto::ObjectRef object;
-  std::string state;  // normalized
+  std::string state;        // normalized
+  bool incomplete = false;  // references media that is still being hashed: not ready to send
 };
 
 struct Change {
@@ -58,6 +60,18 @@ class BlobTransfer {
   virtual void Store(const std::string& hash, const std::string& data) = 0;
 };
 
+// Media files (§11). Results come back through SyncEngine::OnMediaUploaded / OnMediaReady.
+class MediaTransfer {
+ public:
+  virtual ~MediaTransfer() = default;
+  // Makes sure the server has the file (uploads it unless the server has it already).
+  virtual void Upload(const std::string& hash) = 0;
+  // Gets a local copy. States referencing it are applied without waiting (the item shows
+  // as offline); the engine applies them again once the file is there.
+  virtual void Download(const media::Ref& ref) = 0;
+  virtual bool HasLocal(const std::string& hash) = 0;
+};
+
 class SyncEngine : public SessionListener {
  public:
   using Clock = std::function<double()>;
@@ -81,6 +95,7 @@ class SyncEngine : public SessionListener {
     double retryDelay = 2;      // failed blob transfers
     double rescanInterval = 3;  // full check even without a change count increment
     size_t inlineLimit = 16u << 20;  // larger states are uploaded before the submit
+    double mediaWait = 0.5;          // look again while media is being hashed
   };
 
   SyncEngine(SessionClient& client, Project& project, BlobTransfer& blobs, Clock clock);
@@ -92,6 +107,13 @@ class SyncEngine : public SessionListener {
   DeferMode GetDeferMode() const { return deferMode_; }
   void OnBlobFetched(const std::string& hash, std::optional<std::string> data);
   void OnBlobStored(const std::string& hash, bool ok);
+
+  // Without media support (nullptr) paths stay as they are and nothing is transferred.
+  void SetMedia(MediaTransfer* media) { media_ = media; }
+  void OnMediaUploaded(const std::string& hash, bool ok);
+  void OnMediaReady(const std::string& hash);
+  size_t MediaUploads() const;               // files the next transaction waits for
+  size_t MediaDownloads() const { return downloading_.size(); }
 
   Phase GetPhase() const { return phase_; }
   int64_t Seq() const { return seq_; }
@@ -131,7 +153,8 @@ class SyncEngine : public SessionListener {
     std::string txId;
     std::string requestId;
     std::vector<proto::Op> ops;  // afterState always set (for our records)
-    std::set<std::string> uploads;  // hashes still being uploaded
+    std::set<std::string> uploads;       // state hashes still being uploaded
+    std::set<std::string> mediaUploads;  // media hashes still being uploaded
     bool sent = false;
   };
 
@@ -158,6 +181,8 @@ class SyncEngine : public SessionListener {
   void SendOutgoing();
   bool SendsInline(const std::string& state) const;
   void ApplyAndRecord(std::vector<Change> changes, const std::map<std::string, LocalObject>& before);
+  void FetchMedia(const std::vector<Change>& applied);
+  void RefreshMedia();
   bool ServerHasProject() const;
   ObjInfo& Obj(const proto::ObjectRef& ref);
   const ObjInfo* FindObj(const std::string& key) const;
@@ -192,6 +217,11 @@ class SyncEngine : public SessionListener {
   double lastScan_ = -1e9;
   double holdUntil_ = 0;  // back off after failures
   int lastCount_ = -1;
+
+  MediaTransfer* media_ = nullptr;
+  std::set<std::string> mediaOnServer_;  // hashes the server is known to have
+  std::set<std::string> downloading_;
+  std::set<std::string> refresh_;  // object keys to apply again: their media arrived
 
   DeferMode deferMode_ = DeferMode::Always;
   bool playing_ = false;

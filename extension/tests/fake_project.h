@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,7 @@ struct FakeProject : reacollab::Project {
       {"master", "MASTER vol=1\n"}, {"tempo", "TEMPO 1\nBPM 120\n"}, {"markers", "MARKERS 1\n"}};
   int count = 0;
   int applies = 0;
+  std::set<std::string> incomplete;  // track GUIDs whose media is "still being hashed"
 
   int ChangeCount() override { return count; }
 
@@ -32,7 +34,7 @@ struct FakeProject : reacollab::Project {
     for (const auto& t : tracks) {
       list.push_back({t.guid, t.depth});
       const auto ref = ObjectRef::Track(t.guid);
-      m[ref.Key()] = {ref, t.state};
+      m[ref.Key()] = {ref, t.state, incomplete.count(t.guid) > 0};
     }
     const ObjectRef tl{"tracklist", "tracklist"};
     m[tl.Key()] = {tl, reacollab::state::FormatTrackList(list)};

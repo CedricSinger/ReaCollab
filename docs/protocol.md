@@ -17,7 +17,27 @@ session: a token only sees its own session's blobs. Hashes are lowercase hex SHA
 bytes; the server verifies them on upload (`422` on mismatch, `413` if larger than
 `REACOLLAB_MAX_BLOB_SIZE`). Uploading an existing blob returns `200` instead of `201`.
 
-> Resumable *uploads* are not implemented yet (planned with media sync, M5). Downloads resume via `Range`.
+### Resumable uploads (M5)
+
+Large blobs (media) can be uploaded in pieces. Each piece is a `PUT /blobs/{sha256}` with
+`Content-Range: bytes <first>-<last>/<total>` and exactly that many bytes. Pieces must be sent in
+order: `<first>` has to equal what the server has stored so far.
+
+| Response | Meaning |
+|---|---|
+| `202` + `Upload-Offset: n` | piece stored, `n` bytes so far; send the next one from `n` |
+| `201` / `200` | last piece: verified and stored (`200`: the blob existed already) |
+| `409` + `Upload-Offset: n` | wrong `<first>`: continue from `n` |
+| `422` | the complete content does not match the hash; the stored part is discarded |
+| `413` | `<total>` exceeds `REACOLLAB_MAX_BLOB_SIZE` |
+| `400` | malformed `Content-Range`, or `Content-Length` does not match it |
+
+If the connection drops in the middle of a piece, the bytes that arrived are kept. `HEAD` (or
+`GET`) of a blob that does not exist yet answers `404` with `Upload-Offset: n` when `n > 0` bytes of
+it are stored, so a client continues from there. Unfinished uploads are deleted after 24 hours
+without progress.
+
+Downloads resume with `Range: bytes=<n>-` (`206`).
 
 ## Envelope
 

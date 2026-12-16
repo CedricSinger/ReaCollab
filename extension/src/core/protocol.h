@@ -88,6 +88,7 @@ struct Op {
   std::optional<std::string> beforeHash;
   std::optional<std::string> afterHash;
   std::optional<std::string> afterState;  // inline state (optional)
+  std::vector<std::string> mediaRefs;     // hashes of the media the state references
   int64_t seq = 0;                        // assigned by the server
 };
 

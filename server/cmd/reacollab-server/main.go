@@ -96,6 +96,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, ready f
 	}
 
 	go manager.Run(ctx)
+	go cleanPartialUploads(ctx, blobs, logger)
 
 	errCh := make(chan error, 1)
 	creation := "open to anyone who can reach the server"
@@ -158,4 +159,22 @@ func healthcheck(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// partialUploadTTL is how long an interrupted media upload can be resumed.
+const partialUploadTTL = 24 * time.Hour
+
+func cleanPartialUploads(ctx context.Context, blobs *blob.Store, logger *slog.Logger) {
+	t := time.NewTicker(time.Hour)
+	defer t.Stop()
+	for {
+		if n := blobs.CleanPartials(partialUploadTTL); n > 0 {
+			logger.Info("removed unfinished uploads", "count", n)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
 }

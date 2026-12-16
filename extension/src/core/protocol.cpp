@@ -69,6 +69,9 @@ Op OpFrom(const json& j) {
   op.beforeHash = OptStr(j, "before_hash");
   op.afterHash = OptStr(j, "after_hash");
   op.afterState = OptStr(j, "after_state");
+  if (auto it = j.find("media_refs"); it != j.end() && it->is_array())
+    for (const auto& h : *it)
+      if (h.is_string()) op.mediaRefs.push_back(h.get<std::string>());
   op.seq = j.value("seq", int64_t{0});
   return op;
 }
@@ -141,6 +144,7 @@ std::string MakeOpSubmit(const std::string& id, const std::string& txId, const s
            {"object_type", op.object.type}, {"object_id", op.object.id},
            {"before_hash", OptJson(op.beforeHash)}, {"after_hash", OptJson(op.afterHash)}};
     if (op.afterState) o["after_state"] = *op.afterState;
+    if (!op.mediaRefs.empty()) o["media_refs"] = op.mediaRefs;
     arr.push_back(std::move(o));
   }
   j["ops"] = std::move(arr);

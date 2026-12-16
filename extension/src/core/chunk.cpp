@@ -96,9 +96,40 @@ std::optional<std::string> MapAuxRecv(std::string_view line,
   return std::string(line.substr(0, a + 1)) + *mapped + std::string(line.substr(b));
 }
 
+// `FILE "<path>" [rest]` in a SOURCE block. REAPER quotes strings with ", or with ' or `
+// when the string contains a ".
+struct FileLine {
+  std::string path;
+  std::string_view rest;  // everything after the path, as written
+};
+
+std::optional<FileLine> ParseFileLine(std::string_view line) {
+  if (line.substr(0, 5) != "FILE ") return std::nullopt;
+  std::string_view v = Trim(line.substr(5));
+  if (v.empty()) return std::nullopt;
+  const char q = v.front();
+  if (q == '"' || q == '\'' || q == '`') {
+    const size_t end = v.find(q, 1);
+    if (end == std::string_view::npos) return std::nullopt;
+    return FileLine{std::string(v.substr(1, end - 1)), v.substr(end + 1)};
+  }
+  const size_t sp = v.find(' ');
+  if (sp == std::string_view::npos) return FileLine{std::string(v), {}};
+  return FileLine{std::string(v.substr(0, sp)), v.substr(sp)};
+}
+
+std::string Quote(std::string_view s) {
+  for (char q : {'"', '\'', '`'})
+    if (s.find(q) == std::string_view::npos) return q + std::string(s) + q;
+  return '"' + std::string(s) + '"';  // cannot be represented exactly; never happens for paths
+}
+
+bool IsSourceFile(const Walker& w, std::string_view tok) { return tok == "FILE" && w.Top() == "SOURCE"; }
+
 }  // namespace
 
-std::string Normalize(std::string_view raw, Kind kind, const IndexToGuid& indexToGuid) {
+std::string Normalize(std::string_view raw, Kind kind, const IndexToGuid& indexToGuid,
+                      const PathToRef& pathToRef) {
   std::string out;
   out.reserve(raw.size());
   Walker w;
@@ -127,6 +158,9 @@ std::string Normalize(std::string_view raw, Kind kind, const IndexToGuid& indexT
     } else if (IsEnvelope(top)) {
       if (tok == "LANEHEIGHT") drop = true;
       else if (tok == "PT") replaced = NormalizePoint(line);
+    } else if (pathToRef && IsSourceFile(w, tok)) {
+      if (auto f = ParseFileLine(line))
+        if (auto ref = pathToRef(f->path)) replaced = "FILE " + Quote(media::FormatRef(*ref)) + std::string(f->rest);
     }
     w.Feed(line);
     if (drop) return;
@@ -137,7 +171,7 @@ std::string Normalize(std::string_view raw, Kind kind, const IndexToGuid& indexT
 }
 
 std::string Denormalize(std::string_view state, Kind kind, std::string_view localRaw,
-                        const GuidToIndex& guidToIndex) {
+                        const GuidToIndex& guidToIndex, const RefToPath& refToPath) {
   // Local values of the lines Normalize() removed at track level.
   std::string preserved;
   {
@@ -170,6 +204,10 @@ std::string Denormalize(std::string_view state, Kind kind, std::string_view loca
         return;
       }
       replaced = *m;
+    } else if (refToPath && IsSourceFile(w, FirstToken(line))) {
+      if (auto f = ParseFileLine(line))
+        if (auto ref = media::ParseRef(f->path))
+          if (auto path = refToPath(*ref)) replaced = "FILE " + Quote(*path) + std::string(f->rest);
     }
     w.Feed(line);
     out += replaced.empty() ? line : std::string_view(replaced);
@@ -186,6 +224,29 @@ std::set<std::string> ItemGuids(std::string_view state) {
   std::set<std::string> out;
   ForEachLine(state, [&](std::string_view line) {
     if (FirstToken(line) == "IGUID" && line.size() > 6) out.emplace(Trim(line.substr(6)));
+  });
+  return out;
+}
+
+std::set<std::string> MediaPaths(std::string_view raw) {
+  std::set<std::string> out;
+  Walker w;
+  ForEachLine(raw, [&](std::string_view line) {
+    if (IsSourceFile(w, FirstToken(line)))
+      if (auto f = ParseFileLine(line)) out.insert(f->path);
+    w.Feed(line);
+  });
+  return out;
+}
+
+std::map<std::string, std::string> MediaRefs(std::string_view state) {
+  std::map<std::string, std::string> out;
+  Walker w;
+  ForEachLine(state, [&](std::string_view line) {
+    if (IsSourceFile(w, FirstToken(line)))
+      if (auto f = ParseFileLine(line))
+        if (auto ref = media::ParseRef(f->path)) out.emplace(ref->hash, ref->fileName);
+    w.Feed(line);
   });
   return out;
 }

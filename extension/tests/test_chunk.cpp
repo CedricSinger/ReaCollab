@@ -167,3 +167,87 @@ TEST_CASE("utf-8 validation") {
   CHECK(!IsValidUtf8("\xed\xa0\x80"));       // surrogate
   CHECK(!IsValidUtf8("\xf4\x90\x80\x80"));   // above U+10FFFF
 }
+
+// ---------------------------------------------------------------------------
+// Media (M5)
+// ---------------------------------------------------------------------------
+
+#include "core/media.h"
+
+namespace {
+
+const std::string kH1(64, 'a');
+const std::string kH2(64, 'b');
+
+}  // namespace
+
+TEST_CASE("sha256: incremental equals one-shot") {
+  std::string data;
+  for (int i = 0; i < 1000; ++i) data += char(i * 7);
+  for (size_t piece : {1u, 3u, 63u, 64u, 65u, 200u}) {
+    reacollab::Sha256 h;
+    for (size_t i = 0; i < data.size(); i += piece) h.Update(std::string_view(data).substr(i, piece));
+    CHECK(h.FinalHex() == reacollab::Sha256Hex(data));
+  }
+  reacollab::Sha256 empty;
+  CHECK(empty.FinalHex() == reacollab::Sha256Hex(""));
+}
+
+TEST_CASE("media: references and names") {
+  using namespace reacollab::media;
+  const Ref r{kH1, "guitar take.wav"};
+  CHECK(FormatRef(r) == "media/" + kH1 + "/guitar take.wav");
+  CHECK(ParseRef(FormatRef(r)) == r);
+  CHECK(!ParseRef("media/" + kH1 + "/"));
+  CHECK(!ParseRef("media/" + kH1 + "/a/b.wav"));
+  CHECK(!ParseRef("media/" + std::string(64, 'G') + "/a.wav"));
+  CHECK(!ParseRef("/Users/me/a.wav"));
+  CHECK(BaseName("C:\\Audio\\a.wav") == "a.wav");
+  CHECK(BaseName("/x/y/b.wav") == "b.wav");
+  CHECK(BaseName("c.wav") == "c.wav");
+  CHECK(SafeName("a:b?.wav") == "a_b_.wav");
+  CHECK(SafeName("con.wav") == "_con.wav");
+  CHECK(SafeName("name. ") == "name");
+  CHECK(SafeName("..") == "_");
+  CHECK(SafeName("Mein Song") == "Mein Song");
+  CHECK((RefFromDownloadPath("/Users/me/ReaCollab/demo/media/" + kH1 + "/a.wav") == Ref{kH1, "a.wav"}));
+  CHECK((RefFromDownloadPath("C:\\RC\\demo\\media\\" + kH1 + "\\a.wav") == Ref{kH1, "a.wav"}));
+  CHECK(!RefFromDownloadPath("/Users/me/other/" + kH1 + "/a.wav"));
+  CHECK(!RefFromDownloadPath("/Users/me/media/a.wav"));
+}
+
+TEST_CASE("chunk: media paths become references and back") {
+  const std::string raw = Fixture("track_audio.chunk");
+  CHECK((chunk::MediaPaths(raw) == std::set<std::string>{"/Users/me/Music/Song/Audio/guitar.wav",
+                                                         "C:\\Users\\me\\Audio\\take \"1\".wav",
+                                                         "/Volumes/gone/missing.wav"}));
+  using reacollab::media::Ref;
+  const chunk::PathToRef toRef = [](const std::string& p) -> std::optional<Ref> {
+    if (p == "/Users/me/Music/Song/Audio/guitar.wav") return Ref{kH1, "guitar.wav"};
+    if (p == "C:\\Users\\me\\Audio\\take \"1\".wav") return Ref{kH2, "take \"1\".wav"};
+    return std::nullopt;  // missing file: path stays
+  };
+  const std::string state = chunk::Normalize(raw, chunk::Kind::Track, {}, toRef);
+  CHECK(state.find("FILE \"media/" + kH1 + "/guitar.wav\"\n") != std::string::npos);
+  CHECK(state.find("FILE 'media/" + kH2 + "/take \"1\".wav' 1\n") != std::string::npos);  // rest kept
+  CHECK(state.find("FILE \"/Volumes/gone/missing.wav\"\n") != std::string::npos);
+  CHECK(state.find("/Users/me/Music") == std::string::npos);
+  const auto refs = chunk::MediaRefs(state);
+  CHECK(refs.size() == 2);
+  CHECK(refs.count(kH1) && refs.at(kH1) == "guitar.wav");
+  CHECK(refs.count(kH2) && refs.at(kH2) == "take \"1\".wav");
+  // Without a mapping nothing changes (and the item name "take "1".wav" is no FILE line).
+  CHECK(chunk::Normalize(raw, chunk::Kind::Track, {}) == chunk::Normalize(raw, chunk::Kind::Track, {}, {}));
+  CHECK(chunk::MediaRefs(chunk::Normalize(raw, chunk::Kind::Track, {})).empty());
+
+  const chunk::RefToPath toPath = [](const Ref& r) -> std::optional<std::string> {
+    return "/collab/demo/media/" + r.hash + "/" + r.fileName;
+  };
+  const std::string local = chunk::Denormalize(state, chunk::Kind::Track, "", {}, toPath);
+  CHECK(local.find("FILE \"/collab/demo/media/" + kH1 + "/guitar.wav\"\n") != std::string::npos);
+  CHECK(local.find("FILE '/collab/demo/media/" + kH2 + "/take \"1\".wav' 1\n") != std::string::npos);
+  CHECK(local.find("FILE \"/Volumes/gone/missing.wav\"\n") != std::string::npos);
+  // Reading the applied chunk back gives the same state again (downloaded copies are recognized).
+  const chunk::PathToRef fromDownload = [](const std::string& p) { return reacollab::media::RefFromDownloadPath(p); };
+  CHECK(chunk::Normalize(local, chunk::Kind::Track, {}, fromDownload) == state);
+}
