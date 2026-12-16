@@ -183,6 +183,16 @@ func (s *Session) Handle(ctx context.Context, c *Client, e protocol.Envelope, ra
 			mem.presence = &p
 			s.broadcastLocked(c, protocol.PresenceMsg{Envelope: env(protocol.TypePresence, ""), UserID: c.UserID, Presence: p})
 		}
+	case protocol.TypeHistoryReq:
+		var m protocol.HistoryRequest
+		if decode(&m) {
+			s.history(ctx, c, &m)
+		}
+	case protocol.TypeStateReq:
+		var m protocol.StateRequest
+		if decode(&m) {
+			s.stateAt(ctx, c, &m)
+		}
 	case "plugin.manifest", "plugin.request", "plugin.offer", "plugin.decline":
 		s.sendLocked(c, errMsg(e.ID, protocol.ErrNotImplemented, e.Type+" is not implemented yet"))
 	default:
@@ -302,13 +312,13 @@ func (s *Session) opSubmit(ctx context.Context, c *Client, m *protocol.OpSubmit)
 	}
 
 	// 4. Commit (checks before_hash against the materialized state).
-	res, err := s.m.store.Commit(ctx, s.name, c.UserID, m.TxID, m.Ops, s.m.opts.Now())
+	res, err := s.m.store.CommitLabeled(ctx, s.name, c.UserID, m.TxID, m.Label, m.Ops, s.m.opts.Now())
 	var ce *oplog.ConflictError
 	switch {
 	case errors.As(err, &ce):
 		s.reject(c, m, protocol.RejectStale, "object changed since before_hash", ce.Conflicts, nil)
 		return
-	case errors.Is(err, oplog.ErrUnknownRevert), errors.Is(err, oplog.ErrDuplicateOp), errors.Is(err, oplog.ErrTxIDReused):
+	case errors.Is(err, oplog.ErrUnknownRevert), errors.Is(err, oplog.ErrBadRevert), errors.Is(err, oplog.ErrDuplicateOp), errors.Is(err, oplog.ErrTxIDReused):
 		s.reject(c, m, protocol.RejectInvalid, err.Error(), nil, nil)
 		return
 	case err != nil:
@@ -325,7 +335,7 @@ func (s *Session) opSubmit(ctx context.Context, c *Client, m *protocol.OpSubmit)
 		return // already broadcast when it was first committed
 	}
 
-	tx := protocol.Transaction{TxID: m.TxID, Author: c.UserID, TS: res.TS, Ops: m.Ops}
+	tx := protocol.Transaction{TxID: m.TxID, Author: c.UserID, TS: res.TS, Label: m.Label, Ops: m.Ops}
 	for i := range tx.Ops {
 		tx.Ops[i].Seq = res.Seqs[i]
 		if st := tx.Ops[i].AfterState; st != nil && len(*st) > s.m.opts.InlineStateLimit {
@@ -357,6 +367,39 @@ func (s *Session) syncSince(ctx context.Context, c *Client, m *protocol.SyncSinc
 		return
 	}
 	s.sendLocked(c, protocol.SyncOps{Envelope: env(protocol.TypeSyncOps, m.ID), Seq: sess.Seq, Transactions: nonNil(txs)})
+}
+
+func (s *Session) history(ctx context.Context, c *Client, m *protocol.HistoryRequest) {
+	if m.Limit < 1 || m.Limit > protocol.MaxHistoryLimit {
+		s.sendLocked(c, errMsg(m.ID, protocol.ErrBadRequest, fmt.Sprintf("limit must be 1-%d", protocol.MaxHistoryLimit)))
+		return
+	}
+	txs, more, err := s.m.store.History(ctx, s.name, m.BeforeSeq, m.Limit)
+	if err != nil {
+		s.m.log.Error("history failed", "session", s.name, "err", err)
+		s.sendLocked(c, errMsg(m.ID, protocol.ErrInternal, ""))
+		return
+	}
+	s.sendLocked(c, protocol.HistoryResult{Envelope: env(protocol.TypeHistoryRes, m.ID), Transactions: txs, More: more})
+}
+
+func (s *Session) stateAt(ctx context.Context, c *Client, m *protocol.StateRequest) {
+	sess, err := s.m.store.GetSession(ctx, s.name)
+	if err != nil {
+		s.sendLocked(c, errMsg(m.ID, protocol.ErrInternal, ""))
+		return
+	}
+	if m.Seq < 0 || m.Seq > sess.Seq {
+		s.sendLocked(c, errMsg(m.ID, protocol.ErrBadRequest, fmt.Sprintf("seq must be 0-%d", sess.Seq)))
+		return
+	}
+	objs, err := s.m.store.StateAt(ctx, s.name, m.Seq)
+	if err != nil {
+		s.m.log.Error("state failed", "session", s.name, "err", err)
+		s.sendLocked(c, errMsg(m.ID, protocol.ErrInternal, ""))
+		return
+	}
+	s.sendLocked(c, protocol.StateResult{Envelope: env(protocol.TypeStateRes, m.ID), Seq: m.Seq, Objects: objs})
 }
 
 // ---------------------------------------------------------------------------

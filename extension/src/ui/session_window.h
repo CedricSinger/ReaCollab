@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <string>
 
 class ImGui_Context;
@@ -11,12 +12,14 @@ class App;
 
 namespace reacollab::ui {
 
-// The ReaCollab window (ReaImGui): connect form, users, tracks with lock owners.
+// The ReaCollab windows (ReaImGui): the session window (connect form, users, tracks with
+// lock owners) and the history window. Both share one ImGui context.
 class SessionWindow {
  public:
   explicit SessionWindow(plugin::App& app);
 
   void Toggle();
+  void ToggleHistory();
   void Frame();  // call once per timer tick
   bool Visible() const { return open_; }
 
@@ -27,9 +30,14 @@ class SessionWindow {
   void DrawSession();
   void DrawDeferMode();
   void DrawMediaProgress();
+  void DrawHistory();
+  void ConfirmRestore();
 
   plugin::App& app_;
   bool open_ = false;
+  bool historyOpen_ = false;
+  int64_t restoreSeq_ = -1;  // asked in the history window; confirmed after the frame
+  std::string restoreLabel_;
   bool imguiLoaded_ = false;
   ImGui_Context* ctx_ = nullptr;
 

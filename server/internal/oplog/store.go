@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -24,6 +25,7 @@ var (
 	ErrUnknownRevert = errors.New("reverts_op_id does not exist")
 	ErrDuplicateOp   = errors.New("op_id already used")
 	ErrTxIDReused    = errors.New("tx_id already used by another author")
+	ErrBadRevert     = errors.New("reverts_op_id must name an op of the same author on the same object")
 )
 
 // ConflictError is returned by Commit when before_hash does not match the
@@ -60,7 +62,12 @@ type Store struct {
 	db *sql.DB
 }
 
-const schemaVersion = 1
+const schemaVersion = 2
+
+// migrations[v] upgrades a database from user_version v to v+1.
+var migrations = map[int][]string{
+	1: {`ALTER TABLE ops ADD COLUMN label TEXT`},
+}
 
 var schema = []string{
 	`CREATE TABLE sessions (
@@ -93,6 +100,7 @@ var schema = []string{
 		reverts_op_id TEXT,
 		media_refs    TEXT,
 		fx_refs       TEXT,
+		label         TEXT,
 		PRIMARY KEY (session, seq),
 		UNIQUE (session, op_id)
 	)`,
@@ -138,17 +146,27 @@ func (s *Store) migrate() error {
 	if v == schemaVersion {
 		return nil
 	}
-	if v != 0 {
-		return fmt.Errorf("unsupported schema version %d", v)
+	if v > schemaVersion {
+		return fmt.Errorf("unsupported schema version %d (newer server?)", v)
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	for _, stmt := range schema {
-		if _, err := tx.Exec(stmt); err != nil {
-			return err
+	if v == 0 {
+		for _, stmt := range schema {
+			if _, err := tx.Exec(stmt); err != nil {
+				return err
+			}
+		}
+	} else {
+		for ; v < schemaVersion; v++ {
+			for _, stmt := range migrations[v] {
+				if _, err := tx.Exec(stmt); err != nil {
+					return fmt.Errorf("migration %d: %w", v, err)
+				}
+			}
 		}
 	}
 	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion)); err != nil {
@@ -268,10 +286,15 @@ type CommitResult struct {
 	Duplicate bool // the tx_id was already committed; nothing new was written
 }
 
-// Commit validates ops against the materialized state and appends them to the
-// log atomically, assigning consecutive sequence numbers. Lock ownership is
-// checked by the caller. Returns *ConflictError on stale before_hash.
+// Commit is CommitLabeled without a label.
 func (s *Store) Commit(ctx context.Context, session, author, txID string, ops []protocol.Op, now time.Time) (CommitResult, error) {
+	return s.CommitLabeled(ctx, session, author, txID, "", ops, now)
+}
+
+// CommitLabeled validates ops against the materialized state and appends them
+// to the log atomically, assigning consecutive sequence numbers. Lock ownership
+// is checked by the caller. Returns *ConflictError on stale before_hash.
+func (s *Store) CommitLabeled(ctx context.Context, session, author, txID, label string, ops []protocol.Op, now time.Time) (CommitResult, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return CommitResult{}, err
@@ -309,11 +332,17 @@ func (s *Store) Commit(ctx context.Context, session, author, txID string, ops []
 			return CommitResult{}, err
 		}
 		if op.RevertsOpID != nil {
-			err := tx.QueryRowContext(ctx, `SELECT 1 FROM ops WHERE session = ? AND op_id = ?`, session, *op.RevertsOpID).Scan(&one)
+			// Users undo only their own changes (ARCHITECTURE.md §9).
+			var rAuthor, rType, rID string
+			err := tx.QueryRowContext(ctx, `SELECT author, object_type, object_id FROM ops WHERE session = ? AND op_id = ?`,
+				session, *op.RevertsOpID).Scan(&rAuthor, &rType, &rID)
 			if errors.Is(err, sql.ErrNoRows) {
 				return CommitResult{}, fmt.Errorf("%w: %s", ErrUnknownRevert, *op.RevertsOpID)
 			} else if err != nil {
 				return CommitResult{}, err
+			}
+			if rAuthor != author || rType != op.ObjectType || rID != op.ObjectID {
+				return CommitResult{}, fmt.Errorf("%w: %s", ErrBadRevert, *op.RevertsOpID)
 			}
 		}
 	}
@@ -334,12 +363,16 @@ func (s *Store) Commit(ctx context.Context, session, author, txID string, ops []
 		if err != nil {
 			return CommitResult{}, err
 		}
+		var lbl any
+		if label != "" {
+			lbl = label
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO ops
 			(session, seq, tx_id, op_id, author, ts, kind, object_type, object_id,
-			 before_hash, after_hash, reverts_op_id, media_refs, fx_refs)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 before_hash, after_hash, reverts_op_id, media_refs, fx_refs, label)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			session, seq, txID, op.OpID, author, ts, op.Kind, op.ObjectType, op.ObjectID,
-			op.BeforeHash, op.AfterHash, op.RevertsOpID, media, fx); err != nil {
+			op.BeforeHash, op.AfterHash, op.RevertsOpID, media, fx, lbl); err != nil {
 			return CommitResult{}, err
 		}
 		if op.AfterHash == nil {
@@ -423,8 +456,7 @@ func jsonOrNull[T any](v []T) (any, error) {
 // most limit ops (a transaction is never split; the limit may be exceeded to
 // complete the last one).
 func (s *Store) OpsSince(ctx context.Context, session string, after int64, limit int) ([]protocol.Transaction, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT seq, tx_id, op_id, author, ts, kind, object_type, object_id,
-		before_hash, after_hash, reverts_op_id, media_refs, fx_refs
+	rows, err := s.db.QueryContext(ctx, `SELECT `+opColumns+`
 		FROM ops WHERE session = ? AND seq > ? ORDER BY seq`, session, after)
 	if err != nil {
 		return nil, err
@@ -434,34 +466,132 @@ func (s *Store) OpsSince(ctx context.Context, session string, after int64, limit
 	var out []protocol.Transaction
 	n := 0
 	for rows.Next() {
-		var op protocol.Op
-		var txID, author, ts string
-		var media, fx sql.NullString
-		if err := rows.Scan(&op.Seq, &txID, &op.OpID, &author, &ts, &op.Kind, &op.ObjectType, &op.ObjectID,
-			&op.BeforeHash, &op.AfterHash, &op.RevertsOpID, &media, &fx); err != nil {
+		op, txID, author, ts, label, err := scanOp(rows)
+		if err != nil {
 			return nil, err
-		}
-		if media.Valid {
-			if err := json.Unmarshal([]byte(media.String), &op.MediaRefs); err != nil {
-				return nil, err
-			}
-		}
-		if fx.Valid {
-			if err := json.Unmarshal([]byte(fx.String), &op.FxRefs); err != nil {
-				return nil, err
-			}
 		}
 		if len(out) == 0 || out[len(out)-1].TxID != txID {
 			if n >= limit {
 				break
 			}
-			out = append(out, protocol.Transaction{TxID: txID, Author: author, TS: parseTime(ts)})
+			out = append(out, protocol.Transaction{TxID: txID, Author: author, TS: parseTime(ts), Label: label})
 		}
 		last := &out[len(out)-1]
 		last.Ops = append(last.Ops, op)
 		n++
 	}
 	return out, rows.Err()
+}
+
+// History returns up to limit whole transactions whose ops all have
+// seq < before (before <= 0: no bound), in increasing seq, and whether older
+// transactions exist.
+func (s *Store) History(ctx context.Context, session string, before int64, limit int) ([]protocol.Transaction, bool, error) {
+	if before <= 0 {
+		before = math.MaxInt64
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	defer tx.Rollback()
+
+	// The oldest seq of the limit+1 newest transactions below `before` (one more to see
+	// whether older ones exist). Seqs of one transaction are consecutive.
+	rows, err := tx.QueryContext(ctx, `SELECT MIN(seq) AS first FROM ops
+		WHERE session = ? AND seq < ? GROUP BY tx_id ORDER BY first DESC LIMIT ?`, session, before, limit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	var firsts []int64
+	for rows.Next() {
+		var f int64
+		if err := rows.Scan(&f); err != nil {
+			rows.Close()
+			return nil, false, err
+		}
+		firsts = append(firsts, f)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	more := len(firsts) > limit
+	if more {
+		firsts = firsts[:limit]
+	}
+	if len(firsts) == 0 {
+		return []protocol.Transaction{}, false, nil
+	}
+	from := firsts[len(firsts)-1]
+
+	rows, err = tx.QueryContext(ctx, `SELECT `+opColumns+`
+		FROM ops WHERE session = ? AND seq >= ? AND seq < ? ORDER BY seq`, session, from, before)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	out := []protocol.Transaction{}
+	for rows.Next() {
+		op, txID, author, ts, label, err := scanOp(rows)
+		if err != nil {
+			return nil, false, err
+		}
+		if len(out) == 0 || out[len(out)-1].TxID != txID {
+			out = append(out, protocol.Transaction{TxID: txID, Author: author, TS: parseTime(ts), Label: label})
+		}
+		last := &out[len(out)-1]
+		last.Ops = append(last.Ops, op)
+	}
+	return out, more, rows.Err()
+}
+
+// StateAt returns every object that existed right after seq, with its hash then.
+func (s *Store) StateAt(ctx context.Context, session string, seq int64) ([]protocol.ObjectState, error) {
+	// SQLite: with MAX(), the bare columns come from the row holding the maximum.
+	rows, err := s.db.QueryContext(ctx, `SELECT object_type, object_id, after_hash, MAX(seq)
+		FROM ops WHERE session = ? AND seq <= ? GROUP BY object_type, object_id
+		ORDER BY object_type, object_id`, session, seq)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []protocol.ObjectState{}
+	for rows.Next() {
+		var o protocol.ObjectState
+		var hash sql.NullString
+		if err := rows.Scan(&o.Object.Type, &o.Object.ID, &hash, &o.Seq); err != nil {
+			return nil, err
+		}
+		if hash.Valid { // deleted objects are not listed
+			o.Hash = hash.String
+			out = append(out, o)
+		}
+	}
+	return out, rows.Err()
+}
+
+const opColumns = `seq, tx_id, op_id, author, ts, kind, object_type, object_id,
+	before_hash, after_hash, reverts_op_id, media_refs, fx_refs, label`
+
+func scanOp(rows *sql.Rows) (op protocol.Op, txID, author, ts, label string, err error) {
+	var media, fx, lbl sql.NullString
+	if err = rows.Scan(&op.Seq, &txID, &op.OpID, &author, &ts, &op.Kind, &op.ObjectType, &op.ObjectID,
+		&op.BeforeHash, &op.AfterHash, &op.RevertsOpID, &media, &fx, &lbl); err != nil {
+		return
+	}
+	if media.Valid {
+		if err = json.Unmarshal([]byte(media.String), &op.MediaRefs); err != nil {
+			return
+		}
+	}
+	if fx.Valid {
+		if err = json.Unmarshal([]byte(fx.String), &op.FxRefs); err != nil {
+			return
+		}
+	}
+	label = lbl.String
+	return
 }
 
 // Snapshot returns the current seq and the hash of every live object.

@@ -31,6 +31,10 @@ const (
 	TypeSyncSince    = "sync.since"
 	TypeSyncOps      = "sync.ops"
 	TypeSyncSnapshot = "sync.snapshot"
+	TypeHistoryReq   = "history.request"
+	TypeHistoryRes   = "history.result"
+	TypeStateReq     = "state.request"
+	TypeStateRes     = "state.result"
 	TypePresence     = "presence"
 	TypeUserJoined   = "user.joined"
 	TypeUserLeft     = "user.left"
@@ -260,19 +264,25 @@ type Op struct {
 // Object returns the op's object reference.
 func (o *Op) Object() ObjectRef { return ObjectRef{Type: o.ObjectType, ID: o.ObjectID} }
 
-// Transaction groups ops committed together.
+// MaxLabelLen is the longest transaction label in bytes.
+const MaxLabelLen = 256
+
+// Transaction groups ops committed together. Label describes it for the
+// history (e.g. REAPER's undo description); it may be empty.
 type Transaction struct {
 	TxID   string    `json:"tx_id"`
 	Author string    `json:"author"`
 	TS     time.Time `json:"ts"`
+	Label  string    `json:"label,omitempty"`
 	Ops    []Op      `json:"ops"`
 }
 
 // OpSubmit sends a transaction (ops without seq).
 type OpSubmit struct {
 	Envelope
-	TxID string `json:"tx_id"`
-	Ops  []Op   `json:"ops"`
+	TxID  string `json:"tx_id"`
+	Label string `json:"label,omitempty"`
+	Ops   []Op   `json:"ops"`
 }
 
 // OpAck confirms a submitted transaction.
@@ -339,6 +349,43 @@ type SyncSnapshot struct {
 }
 
 // ---------------------------------------------------------------------------
+// History
+// ---------------------------------------------------------------------------
+
+// MaxHistoryLimit is the most transactions one history.request returns.
+const MaxHistoryLimit = 500
+
+// HistoryRequest asks for up to Limit transactions with seq < BeforeSeq
+// (BeforeSeq <= 0: the newest ones).
+type HistoryRequest struct {
+	Envelope
+	BeforeSeq int64 `json:"before_seq"`
+	Limit     int   `json:"limit"`
+}
+
+// HistoryResult answers history.request: transactions in increasing seq
+// (without inline states). More tells whether older ones exist.
+type HistoryResult struct {
+	Envelope
+	Transactions []Transaction `json:"transactions"`
+	More         bool          `json:"more"`
+}
+
+// StateRequest asks for the materialized state right after Seq.
+type StateRequest struct {
+	Envelope
+	Seq int64 `json:"seq"`
+}
+
+// StateResult answers state.request: every object that existed after Seq,
+// with its hash then. States are fetched via GET /blobs/{hash}.
+type StateResult struct {
+	Envelope
+	Seq     int64         `json:"seq"`
+	Objects []ObjectState `json:"objects"`
+}
+
+// ---------------------------------------------------------------------------
 // Validation
 // ---------------------------------------------------------------------------
 
@@ -347,6 +394,9 @@ type SyncSnapshot struct {
 func ValidateSubmit(m *OpSubmit, maxOps int) error {
 	if strings.TrimSpace(m.TxID) == "" {
 		return errors.New("tx_id is required")
+	}
+	if len(m.Label) > MaxLabelLen {
+		return fmt.Errorf("label is longer than %d bytes", MaxLabelLen)
 	}
 	if len(m.Ops) == 0 {
 		return errors.New("transaction has no ops")

@@ -90,6 +90,10 @@ void SyncEngine::Reset() {
   lastScan_ = -1e9;
   holdUntil_ = 0;
   lastCount_ = -1;
+  history_.Clear();
+  historyRequestId_.clear();
+  historyLoaded_ = false;
+  revert_.reset();
 }
 
 void SyncEngine::OnSessionStarted() {
@@ -116,6 +120,8 @@ void SyncEngine::StartSync() {
 void SyncEngine::OnConnectionLost() {
   phase_ = Phase::Offline;
   lockWait_.clear();
+  historyRequestId_.clear();  // asked again after the reconnect
+  if (revert_) FailRevert("the connection was lost");
 }
 
 void SyncEngine::OnSessionEnded() {
@@ -130,8 +136,19 @@ void SyncEngine::OnSessionMessage(const proto::Incoming& in) {
       if (in.id == syncRequestId_ && !syncAnswered_) HandleSyncResponse(in);
     } else if (in.type == "op.broadcast") {
       Incoming x{proto::ParseTransaction(in.body)};
+      RecordHistory(x.tx);
       if (syncAnswered_) incoming_.push_back(std::move(x));
       else held_.push_back(std::move(x));
+    } else if (in.type == "history.result" || (in.type == "error" && in.id == historyRequestId_)) {
+      if (in.id != historyRequestId_) return;
+      historyRequestId_.clear();
+      if (in.type == "history.result") {
+        history_.AddPage(proto::ParseHistoryResult(in.body));
+        historyLoaded_ = true;
+      }
+    } else if (revert_ && !revert_->stateRequestId.empty() && in.id == revert_->stateRequestId) {
+      if (in.type == "state.result") PlanRestore(*revert_, proto::ParseStateResult(in.body));
+      else FailRevert("the server could not give the state at that point");
     } else if (outgoing_ && outgoing_->sent && in.id == outgoing_->requestId) {
       if (in.type == "op.ack") {
         HandleAck(proto::ParseOpAck(in.body));
@@ -171,8 +188,16 @@ void SyncEngine::HandleSyncResponse(const proto::Incoming& in) {
       }
       incoming_.push_back(std::move(x));
     }
+    // The history may have a gap now: load it again.
+    if (historyLoaded_) {
+      history_.Clear();
+      historyLoaded_ = false;
+    }
   } else {
-    for (auto& tx : proto::ParseSyncOps(in.body).transactions) incoming_.push_back(Incoming{std::move(tx)});
+    for (auto& tx : proto::ParseSyncOps(in.body).transactions) {
+      RecordHistory(tx);
+      incoming_.push_back(Incoming{std::move(tx)});
+    }
   }
   for (auto& h : held_) incoming_.push_back(std::move(h));
   held_.clear();
@@ -249,14 +274,18 @@ void SyncEngine::Tick() {
   }
   // Not every change bumps the change count (e.g. some API calls without an undo point).
   if (!dirty_ && now - lastScan_ >= timing_.rescanInterval) dirty_ = true;
+  if (!historyLoaded_ && historyRequestId_.empty()) RequestHistory(0);
+
   // Incoming changes are normally applied before looking for local ones; held-back ones
   // do not stop local changes from being sent (Detect checks for overlaps).
   const bool waitForIncoming = !incoming_.empty() && !(Deferring() && !catchUp_);
-  if (!dirty_ || outgoing_ || !lockWait_.empty() || waitForIncoming) return;
-  if (now - lastChange_ < timing_.debounce || now < holdUntil_) return;
-  dirty_ = false;
-  lastScan_ = now;
-  Detect();
+  if (dirty_ && !outgoing_ && lockWait_.empty() && !waitForIncoming && now - lastChange_ >= timing_.debounce &&
+      now >= holdUntil_) {
+    dirty_ = false;
+    lastScan_ = now;
+    Detect();
+  }
+  if (revert_) StepRevert(now);
 }
 
 // ---------------------------------------------------------------------------
@@ -299,6 +328,7 @@ bool SyncEngine::StatesAvailable(Incoming& in) {
 void SyncEngine::OnBlobFetched(const std::string& hash, std::optional<std::string> data) {
   if (!fetching_.erase(hash)) return;
   if (data && Sha256Hex(*data) == hash) {
+    if (revert_) revert_->states[hash] = *data;  // kept apart: fetched_ is pruned while applying
     fetched_[hash] = std::move(*data);
     retryFetch_.erase(hash);
   } else {
@@ -413,7 +443,7 @@ void SyncEngine::ApplyIncoming(size_t count) {
       maxSeq = std::max(maxSeq, in.seq);
     } else if (outgoing_ && outgoing_->sent && in.tx.txId == outgoing_->txId) {
       // Our own transaction, committed while the ack was lost (reconnect).
-      proto::OpAck ack{in.tx.txId, {}};
+      proto::OpAck ack{in.tx.txId, {}, {}};
       for (const auto& op : in.tx.ops) ack.seqs.push_back(op.seq);
       HandleAck(ack);
       for (const auto& op : in.tx.ops) maxSeq = std::max(maxSeq, op.seq);
@@ -624,6 +654,7 @@ void SyncEngine::Detect() {
 
   Outgoing out;
   out.txId = proto::NewUuid();
+  out.label = proto::TruncateLabel(project_.UndoLabel());
   for (const auto& key : changed) {
     const ObjInfo* o = FindObj(key);
     const auto serverHash = o ? o->serverHash : std::nullopt;
@@ -743,7 +774,7 @@ void SyncEngine::SendOutgoing() {
     if (op.afterState && !SendsInline(*op.afterState)) op.afterState.reset();  // uploaded
   outgoing_->requestId = client_.NextRequestId();
   outgoing_->sent = true;
-  client_.SendText(proto::MakeOpSubmit(outgoing_->requestId, outgoing_->txId, ops));
+  client_.SendText(proto::MakeOpSubmit(outgoing_->requestId, outgoing_->txId, ops, outgoing_->label));
 }
 
 void SyncEngine::OnBlobStored(const std::string& hash, bool ok) {
@@ -817,14 +848,22 @@ void SyncEngine::FetchMedia(const std::vector<Change>& applied) {
 size_t SyncEngine::MediaUploads() const { return outgoing_ ? outgoing_->mediaUploads.size() : 0; }
 
 void SyncEngine::HandleAck(const proto::OpAck& ack) {
-  for (const auto& op : outgoing_->ops) {
+  proto::Transaction tx{outgoing_->txId, client_.UserId(), ack.ts, outgoing_->label, {}};
+  for (size_t i = 0; i < outgoing_->ops.size(); ++i) {
+    const proto::Op& op = outgoing_->ops[i];
     ObjInfo& o = Obj(op.object);
     o.serverHash = op.afterHash;
     o.serverState = op.afterHash ? op.afterState : std::nullopt;
-    o.localBase = op.afterHash;
+    // A revert was applied before it was sent; its local base is what REAPER read back.
+    if (outgoing_->revertWhat.empty()) o.localBase = op.afterHash;
     mediaOnServer_.insert(op.mediaRefs.begin(), op.mediaRefs.end());
     client_.KeepLock(op.object);
+    proto::Op h = op;
+    h.afterState.reset();
+    h.seq = i < ack.seqs.size() ? ack.seqs[i] : 0;
+    tx.ops.push_back(std::move(h));
   }
+  RecordHistory(tx);
   ownSeqs_.insert(ack.seqs.begin(), ack.seqs.end());
   AdvanceSeq();
   outgoing_.reset();
@@ -847,10 +886,274 @@ void SyncEngine::HandleReject(const proto::OpReject& r) {
   for (const auto& op : out.ops) what[op.object.Key()] = op.object;
   std::set<std::string> denied;
   for (const auto& c : r.conflicts) denied.insert(c.object.Key());
-  if (r.reason != "lock" && r.reason != "stale_before_hash")
+  if (!out.revertWhat.empty())
+    Tell({}, out.revertWhat + " did not go through: " +
+                 (r.reason == "lock"                ? "someone took one of its objects"
+                  : r.reason == "stale_before_hash" ? "someone changed one of its objects at the same time"
+                                                    : r.reason + (r.message.empty() ? "" : " (" + r.message + ")")));
+  else if (r.reason != "lock" && r.reason != "stale_before_hash")
     Tell({}, "The server rejected a change (" + r.reason + (r.message.empty() ? "" : ": " + r.message) + ")");
   Revert(what, denied, project_.ReadAll());
   if (r.reason == "stale_before_hash") StartSync();  // we missed something: catch up
+}
+
+// ---------------------------------------------------------------------------
+// History, collab undo/redo, restore (§9)
+// ---------------------------------------------------------------------------
+
+void SyncEngine::RequestHistory(int64_t beforeSeq) {
+  historyRequestId_ = client_.NextRequestId();
+  client_.SendText(proto::MakeHistoryRequest(historyRequestId_, beforeSeq, timing_.historyPage));
+}
+
+void SyncEngine::LoadOlderHistory() {
+  if (phase_ == Phase::Offline || !historyRequestId_.empty() || !history_.More()) return;
+  RequestHistory(history_.OldestSeq());
+}
+
+void SyncEngine::RecordHistory(const proto::Transaction& tx) { history_.Add(tx); }
+
+std::optional<SyncEngine::RevertKind> SyncEngine::RevertInProgress() const {
+  if (!revert_) return std::nullopt;
+  return revert_->kind;
+}
+
+std::optional<std::string> SyncEngine::NextUndoLabel() const {
+  if (const history::Step* s = history_.NextUndo(client_.UserId())) return s->label;
+  return std::nullopt;
+}
+
+std::optional<std::string> SyncEngine::NextRedoLabel() const {
+  if (const history::Step* s = history_.NextRedo(client_.UserId())) return s->label;
+  return std::nullopt;
+}
+
+void SyncEngine::Undo() { StartRevert(RevertKind::Undo, -1, {}); }
+void SyncEngine::Redo() { StartRevert(RevertKind::Redo, -1, {}); }
+void SyncEngine::RestoreTo(int64_t seq, const std::string& label) { StartRevert(RevertKind::Restore, seq, label); }
+
+namespace {
+
+std::string Quoted(const std::string& label) { return label.empty() ? "your last change" : "\"" + label + "\""; }
+
+}  // namespace
+
+void SyncEngine::StartRevert(RevertKind kind, int64_t restoreSeq, const std::string& label) {
+  const char* verb = kind == RevertKind::Undo ? "undo" : kind == RevertKind::Redo ? "redo" : "restore";
+  if (phase_ != Phase::Ready) {
+    Tell({}, std::string("Cannot ") + verb + " now: not in sync with the session.");
+    return;
+  }
+  if (revert_) {
+    Tell({}, std::string("Cannot ") + verb + " yet: the previous undo, redo or restore is still running.");
+    return;
+  }
+  PendingRevert r;
+  r.kind = kind;
+  r.deadline = clock_() + timing_.revertTimeout;
+  if (kind == RevertKind::Restore) {
+    r.restoreSeq = restoreSeq;
+    r.label = label;
+    r.what = "Restoring the project";
+    r.stateRequestId = client_.NextRequestId();
+    client_.SendText(proto::MakeStateRequest(r.stateRequestId, restoreSeq));
+  }
+  revert_ = std::move(r);
+  // Changes not sent yet come first (Ctrl+Z right after an edit undoes that edit).
+  dirty_ = true;
+  lastChange_ = -1e9;
+}
+
+void SyncEngine::FailRevert(const std::string& why) {
+  if (!revert_) return;
+  const std::string what = !revert_->what.empty()                ? revert_->what
+                           : revert_->kind == RevertKind::Undo ? "Undo"
+                           : revert_->kind == RevertKind::Redo ? "Redo"
+                                                               : "Restoring the project";
+  Tell({}, what + " did not go through: " + why + ".");
+  revert_.reset();
+}
+
+void SyncEngine::StepRevert(double now) {
+  PendingRevert& r = *revert_;
+  if (now > r.deadline) {
+    FailRevert(r.stateRequestId.empty() ? "it took too long" : "the server did not answer");
+    return;
+  }
+  if (!r.stateRequestId.empty()) return;  // restore: waiting for the state at that point
+  // Own changes first: they are part of the history the undo works on.
+  if (outgoing_ || !lockWait_.empty() || dirty_) return;
+  if (!r.planned) {
+    if (!PlanRevert(r)) {
+      revert_.reset();
+      return;
+    }
+    r.planned = true;
+  }
+  if (auto why = CheckRevert(r)) {
+    FailRevert(*why);
+    return;
+  }
+  if (!RevertStates(r)) return;
+
+  // Locks: every object must be ours. Someone else holding one ends it; free ones are taken.
+  std::vector<ObjectRef> tracks, globals;
+  bool waiting = false;
+  for (const auto& p : r.ops) {
+    const auto holder = client_.LockHolder(p.ref);
+    if (holder && *holder != client_.UserId()) {
+      FailRevert(client_.UserName(*holder) + " is editing " + project_.DisplayName(p.ref));
+      return;
+    }
+    if (holder) continue;
+    waiting = true;
+    if (!client_.IsLockPending(p.ref)) (IsTrack(p.ref) ? tracks : globals).push_back(p.ref);
+  }
+  if (!tracks.empty()) client_.RequestLocks(tracks, 0, true, true);
+  if (!globals.empty()) client_.RequestLocks(globals, 2000, true, true);  // implicit lock (§7)
+  if (waiting) return;
+
+  SubmitRevert(r);
+  revert_.reset();
+}
+
+bool SyncEngine::PlanRevert(PendingRevert& r) {
+  const std::string me = client_.UserId();
+  const bool undo = r.kind == RevertKind::Undo;
+  const history::Step* step = undo ? history_.NextUndo(me) : history_.NextRedo(me);
+  if (!step) {
+    if (undo)
+      Tell({}, history_.More() ? "Nothing to undo in the loaded history (load older entries in the history window)."
+                               : "Nothing to undo.");
+    else
+      Tell({}, "Nothing to redo.");
+    return false;
+  }
+  r.what = std::string(undo ? "Undo of " : "Redo of ") + Quoted(step->label);
+  r.label = proto::TruncateLabel((undo ? "Undo: " : "Redo: ") + (step->label.empty() ? std::string("edit") : step->label));
+  for (const auto& so : step->objects) {
+    Planned p{so.object, undo ? so.after : so.before, undo ? so.before : so.after, undo ? so.lastOpId : so.undoOpId};
+    if (!p.target && !IsTrack(p.ref)) {
+      Tell({}, "Cannot undo sharing the project with the session.");
+      return false;
+    }
+    if (p.revertsOpId.empty()) {  // cannot happen for a step on the redo stack
+      Tell({}, "Cannot redo " + Quoted(step->label) + ".");
+      return false;
+    }
+    r.ops.push_back(std::move(p));
+  }
+  return true;
+}
+
+void SyncEngine::PlanRestore(PendingRevert& r, const proto::Snapshot& at) {
+  r.stateRequestId.clear();
+  std::map<std::string, std::pair<ObjectRef, std::optional<std::string>>> target;  // key -> (ref, hash)
+  for (const auto& o : at.objects) target[o.object.Key()] = {o.object, o.hash};
+  for (const auto& [key, o] : objs_)
+    if (o.serverHash && !target.count(key)) target[key] = {o.ref, std::nullopt};
+  for (const auto& [key, t] : target) {
+    const ObjInfo* o = FindObj(key);
+    const auto cur = o ? o->serverHash : std::nullopt;
+    if (cur == t.second) continue;
+    if (!t.second && !IsTrack(t.first)) continue;  // global objects always exist
+    r.ops.push_back({t.first, cur, t.second, {}});
+  }
+  if (r.ops.empty()) {
+    Tell({}, "The project is already in that state.");
+    revert_.reset();
+    return;
+  }
+  r.label = proto::TruncateLabel("Restore to #" + std::to_string(r.restoreSeq) +
+                                 (r.label.empty() ? std::string() : " (" + r.label + ")"));
+  r.planned = true;
+}
+
+// The objects must still be as the undo expects: nobody changed them since (including
+// changes that arrived but are not applied yet, e.g. held back during playback).
+std::optional<std::string> SyncEngine::CheckRevert(const PendingRevert& r) const {
+  const auto pending = PendingAuthors();
+  for (const auto& p : r.ops) {
+    const std::string key = p.ref.Key();
+    std::optional<std::string> who;
+    if (auto it = pending.find(key); it != pending.end()) {
+      who = it->second;
+    } else {
+      const ObjInfo* o = FindObj(key);
+      if ((o ? o->serverHash : std::nullopt) == p.expect) continue;
+      who = history_.LastAuthor(p.ref);
+    }
+    const std::string name = who && !who->empty() ? (*who == client_.UserId() ? "you" : client_.UserName(*who))
+                                                   : "someone";
+    return name + " changed " + project_.DisplayName(p.ref) + " since";
+  }
+  return std::nullopt;
+}
+
+// Fetches the target states. True once all are here.
+bool SyncEngine::RevertStates(PendingRevert& r) {
+  bool ok = true;
+  std::optional<std::map<std::string, LocalObject>> local;
+  const double now = clock_();
+  for (const auto& p : r.ops) {
+    if (!p.target || r.states.count(*p.target)) continue;
+    const std::string& h = *p.target;
+    if (auto it = fetched_.find(h); it != fetched_.end()) {
+      r.states[h] = it->second;
+      continue;
+    }
+    bool found = false;
+    for (const auto& [key, o] : objs_)
+      if (o.serverHash == h && o.serverState) {
+        r.states[h] = *o.serverState;
+        found = true;
+        break;
+      }
+    if (!found) {
+      if (!local) local = project_.ReadAll();
+      for (const auto& [key, lo] : *local)
+        if (Sha256Hex(lo.state) == h) {
+          r.states[h] = lo.state;
+          found = true;
+          break;
+        }
+    }
+    if (found) continue;
+    ok = false;
+    if (fetching_.count(h)) continue;
+    if (auto it = retryFetch_.find(h); it != retryFetch_.end() && now < it->second) continue;
+    fetching_.insert(h);
+    blobs_.Fetch(h);
+  }
+  return ok;
+}
+
+// Applies the target states locally, then sends them (like a local edit; a reject reverts
+// them to the server's states).
+void SyncEngine::SubmitRevert(PendingRevert& r) {
+  const char* kind = r.kind == RevertKind::Undo ? "undo" : r.kind == RevertKind::Redo ? "redo" : "restore";
+  Outgoing out;
+  out.txId = proto::NewUuid();
+  out.label = r.label;
+  out.revertWhat = r.what;
+  std::vector<Change> changes;
+  for (const auto& p : r.ops) {
+    proto::Op op;
+    op.opId = proto::NewUuid();
+    op.kind = kind;
+    op.object = p.ref;
+    op.beforeHash = p.expect;
+    op.afterHash = p.target;
+    if (p.target) {
+      op.afterState = r.states.at(*p.target);
+      for (const auto& [h, name] : chunk::MediaRefs(*op.afterState)) op.mediaRefs.push_back(h);
+    }
+    if (!p.revertsOpId.empty()) op.revertsOpId = p.revertsOpId;
+    changes.push_back({p.ref, op.afterState});
+    out.ops.push_back(std::move(op));
+  }
+  ApplyAndRecord(changes, project_.ReadAll());
+  Submit(std::move(out));
 }
 
 // ---------------------------------------------------------------------------
@@ -886,6 +1189,10 @@ std::string SyncEngine::StatusText() const {
                                : "Syncing with the server (" + std::to_string(fetching_.size()) + " downloads)…";
     case Phase::WaitingForHost: return "Waiting for the host to share the project…";
     case Phase::Ready:
+      if (revert_)
+        return revert_->kind == RevertKind::Undo   ? "Undoing…"
+               : revert_->kind == RevertKind::Redo ? "Redoing…"
+                                                   : "Restoring…";
       if (!incoming_.empty() && Deferring() && !catchUp_) {
         const size_t n = PendingChanges();
         return std::to_string(n) + (n == 1 ? " change waits" : " changes wait") + " for playback to stop";

@@ -150,7 +150,7 @@ Every change is broadcast to the other clients:
 A transaction is submitted with `op.submit`:
 
 ```json
-{ "type": "op.submit", "id": "9", "v": 1, "tx_id": "uuid",
+{ "type": "op.submit", "id": "9", "v": 1, "tx_id": "uuid", "label": "Track volume change",
   "ops": [ {
     "op_id": "uuid", "kind": "edit",
     "object_type": "track", "object_id": "{…}",
@@ -167,7 +167,12 @@ A transaction is submitted with `op.submit`:
   beforehand with `PUT /blobs/{after_hash}`. Inline is simpler and faster for typical track chunks;
   use the upload for very large states (the WebSocket message limit is 32 MiB).
 - Kinds: `create` (`before_hash: null`), `edit`, `delete` (`after_hash: null`, tracks only),
-  `undo` / `redo` (`reverts_op_id` required and must exist), `restore`.
+  `undo` / `redo` (`reverts_op_id` required), `restore`. `undo`, `redo` and `restore` may also
+  create (`before_hash: null`) or delete (`after_hash: null`, tracks only) an object.
+- `reverts_op_id` must name an op of the **same author** on the **same object**: an undo names an
+  op of the step it reverts, a redo names the undo op it reverts (ARCHITECTURE.md §9).
+- `label` (optional, transaction level, at most 256 bytes): a description for the history, e.g.
+  REAPER's undo description. It is stored and included in broadcasts, `sync.ops` and history.
 - One object at most once per transaction; up to 10 000 ops.
 
 Server checks, in order (the first failure rejects the whole transaction; nothing is applied):
@@ -179,7 +184,7 @@ Server checks, in order (the first failure rejects the whole transaction; nothin
 | inline `after_state` matches `after_hash`; uploaded states exist | `invalid` / `missing_state` | `missing` (hashes) |
 | every `media_refs` blob exists | `missing_media` | `missing` |
 | `before_hash` equals the server's current hash | `stale_before_hash` | `conflicts[].current_hash` |
-| `reverts_op_id` exists, `op_id`s unused | `invalid` | `message` |
+| `reverts_op_id` exists and is the sender's op on the same object, `op_id`s unused | `invalid` | `message` |
 
 ```json
 { "type": "op.reject", "id": "9", "v": 1, "tx_id": "uuid", "reason": "stale_before_hash",
@@ -198,7 +203,7 @@ On success the sender gets
 (`seqs` in op order) and every other client gets
 
 ```json
-{ "type": "op.broadcast", "v": 1, "tx_id": "uuid", "author": "uuid", "ts": "…",
+{ "type": "op.broadcast", "v": 1, "tx_id": "uuid", "author": "uuid", "ts": "…", "label": "…",
   "ops": [ { "seq": 1043, "…": "as submitted" } ] }
 ```
 
@@ -232,6 +237,35 @@ Otherwise (or if `last_seq` is negative or ahead of the server):
 
 The client fetches each state with `GET /blobs/{hash}`; objects not listed do not exist.
 Transactions in `sync.ops` never carry inline states.
+
+## History (M6)
+
+```json
+{ "type": "history.request", "id": "5", "v": 1, "before_seq": 0, "limit": 200 }
+```
+
+Returns up to `limit` (1–500) whole transactions whose seqs are below `before_seq` (`0`: the
+newest), in increasing seq, without inline states:
+
+```json
+{ "type": "history.result", "id": "5", "v": 1, "more": true,
+  "transactions": [ { "tx_id": "…", "author": "…", "ts": "…", "label": "…", "ops": [ … ] } ] }
+```
+
+`more` tells whether older transactions exist; ask again with `before_seq` = the first seq of the
+oldest transaction received. A bad `limit` gets `error` / `bad_request`.
+
+```json
+{ "type": "state.request", "id": "6", "v": 1, "seq": 1001 }
+```
+
+Returns every object that existed right after `seq` (0 … current seq) with its hash then; fetch
+the states with `GET /blobs/{hash}` (used to restore the project to a point in history):
+
+```json
+{ "type": "state.result", "id": "6", "v": 1, "seq": 1001,
+  "objects": [ { "object": {…}, "hash": "sha256", "seq": 998 } ] }
+```
 
 ## Not implemented yet
 

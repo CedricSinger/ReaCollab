@@ -86,7 +86,8 @@ const ApiFunc kFuncs[] = {
     {"ReaCollab_GetStatus", reinterpret_cast<void*>(&GetStatus), reinterpret_cast<void*>(&VGetStatus),
      "bool\0char*,int\0jsonOutNeedBig,jsonOutNeedBig_sz\0"
      "Returns true while connected, plus the session status as JSON: state, status, session, "
-     "user_id, users, locks (with holder_name) and recent notices."},
+     "user_id, users, locks (with holder_name), recent notices, sync, media and history (what "
+     "ReaCollab: Undo/Redo would revert)."},
 };
 
 void Apply(RegisterFn reg, bool add) {

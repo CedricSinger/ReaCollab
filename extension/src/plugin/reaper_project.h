@@ -20,6 +20,7 @@ class ReaperProject : public Project {
   std::map<std::string, LocalObject> ReadAll() override;
   void Apply(const std::vector<Change>& changes) override;
   std::string DisplayName(const proto::ObjectRef& o) override;
+  std::string UndoLabel() override;
 
  private:
   std::string ReadChunk(MediaTrack* tr);

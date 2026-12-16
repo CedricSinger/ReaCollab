@@ -1,3 +1,6 @@
+#include <cmath>
+#include <cstdio>
+
 #include "core/sha256.h"
 #include "core/sync_engine.h"
 #include "fake_project.h"
@@ -51,6 +54,19 @@ struct Fixture {
 
   void Server(const json& msg) { client.OnMessage(msg.dump()); }
 
+  // Server time for `now` (RFC 3339).
+  std::string Ts() const {
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "2026-12-16T10:%02d:%06.3fZ", int(now / 60) % 60, std::fmod(now, 60.0));
+    return buf;
+  }
+
+  bool Told(const std::string& part) const {
+    for (const auto& n : client.Notices())
+      if (n.text.find(part) != std::string::npos) return true;
+    return false;
+  }
+
   void Tick(double dt = 0.2) {
     now += dt;
     client.Tick();
@@ -94,7 +110,8 @@ struct Fixture {
     if (subs.empty()) return {};
     json seqs = json::array();
     for (size_t i = 0; i < subs[0]["ops"].size(); ++i) seqs.push_back(firstSeq + int64_t(i));
-    Server({{"type", "op.ack"}, {"id", subs[0]["id"]}, {"v", 1}, {"tx_id", subs[0]["tx_id"]}, {"seqs", seqs}});
+    Server({{"type", "op.ack"}, {"id", subs[0]["id"]}, {"v", 1}, {"tx_id", subs[0]["tx_id"]}, {"seqs", seqs},
+            {"ts", Ts()}});
     return subs[0];
   }
 
@@ -127,7 +144,7 @@ struct Fixture {
       op["after_state"] = *state;
     }
     Server({{"type", "op.broadcast"}, {"v", 1}, {"tx_id", "tx" + std::to_string(seq)}, {"author", "other"},
-            {"ops", json::array({op})}});
+            {"ts", Ts()}, {"ops", json::array({op})}});
   }
 };
 
@@ -766,4 +783,297 @@ TEST_CASE("media: incoming media is downloaded; the track is applied again when 
   f.Broadcast(8, "track", kB, "edit", st, st + "VOL 1\n");
   f.Tick();
   CHECK(media.downloads.size() == 1);
+}
+
+// ---------------------------------------------------------------------------
+// History, collab undo/redo, restore (M6)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Edits track A as "me" and gets it acked as seq `seq`.
+void EditAndAck(Fixture& f, const std::string& state, int64_t seq, const std::string& label = {}) {
+  f.project.undoLabel = label;
+  f.project.Edit(kA, state);
+  f.Tick();
+  f.GrantLocks();
+  f.Tick();
+  f.AckSubmit(seq);
+  f.Tick();
+}
+
+// Answers the pending blob fetches with the given states.
+void Serve(Fixture& f, const std::vector<std::string>& states) {
+  for (const auto& st : states)
+    for (const auto& h : f.blobs.fetches)
+      if (h == Sha256Hex(st)) f.engine.OnBlobFetched(h, st);
+  f.blobs.fetches.clear();
+}
+
+}  // namespace
+
+TEST_CASE("history: loaded on join, fed by acks and broadcasts, labels are sent") {
+  Fixture f;
+  f.PublishedHost();
+  auto reqs = f.t.Take("history.request");
+  CHECK(reqs.size() == 1);
+  CHECK(reqs.size() == 1 && reqs[0]["before_seq"] == 0 && reqs[0]["limit"] == 200);
+  f.Server({{"type", "history.result"}, {"id", reqs[0]["id"]}, {"v", 1}, {"transactions", json::array()},
+            {"more", false}});
+  f.Tick();
+  CHECK(f.t.Take("history.request").empty());
+
+  f.project.undoLabel = "Track volume change";
+  f.project.Edit(kA, "TRACK A v2\n");
+  f.Tick();
+  f.GrantLocks();
+  f.Tick();
+  auto sub = f.AckSubmit(7);
+  CHECK(sub["label"] == "Track volume change");
+  f.Broadcast(8, "track", kB, "edit", "TRACK B v1\n", "TRACK B v2\n");
+  f.Tick();
+  const auto& rows = f.engine.History().Rows();
+  CHECK(rows.size() == 3);  // publish, my edit, their edit
+  CHECK(rows.size() == 3 && rows[1].label == "Track volume change" && rows[1].author == "me");
+  CHECK(rows.size() == 3 && rows[2].author == "other" && rows[2].firstSeq == 8);
+  CHECK(f.engine.NextUndoLabel() == std::optional<std::string>("Track volume change"));
+}
+
+TEST_CASE("undo: reverts my last change and can be redone") {
+  Fixture f;
+  f.PublishedHost();
+  EditAndAck(f, "TRACK A v2\n", 7, "Edit A");
+  const auto editOp = f.engine.History().NextUndo("me")->objects[0].lastOpId;
+
+  f.engine.Undo();
+  f.Tick();
+  f.GrantLocks();
+  f.Tick();
+  CHECK(f.blobs.fetches.size() == 1);  // v1 is neither the server's nor the local state anymore
+  Serve(f, {"TRACK A v1\n"});
+  f.Tick();
+  f.GrantLocks();
+  f.Tick();
+  CHECK(f.project.State(kA) == "TRACK A v1\n");  // applied right away
+  auto sub = f.AckSubmit(8);
+  CHECK(sub["label"] == "Undo: Edit A");
+  CHECK(sub["ops"].size() == 1);
+  auto op = sub["ops"][0];
+  CHECK(op["kind"] == "undo");
+  CHECK(op["reverts_op_id"] == editOp);
+  CHECK(op["before_hash"] == Sha256Hex("TRACK A v2\n"));
+  CHECK(op["after_state"] == "TRACK A v1\n");
+  f.Tick();
+  f.Tick();
+  CHECK(f.t.Take("op.submit").empty());  // the applied state is not sent again as an edit
+  CHECK(f.engine.NextRedoLabel() == std::optional<std::string>("Edit A"));
+
+  f.engine.Redo();
+  for (int i = 0; i < 3; ++i) {
+    f.Tick();
+    f.GrantLocks();
+    Serve(f, {"TRACK A v2\n"});
+  }
+  auto redo = f.AckSubmit(9);
+  CHECK(redo["ops"][0]["kind"] == "redo");
+  CHECK(redo["ops"][0]["reverts_op_id"] == sub["ops"][0]["op_id"]);
+  CHECK(redo["ops"][0]["after_state"] == "TRACK A v2\n");
+  CHECK(f.project.State(kA) == "TRACK A v2\n");
+  f.Tick();
+  CHECK(!f.engine.NextRedoLabel());
+  CHECK(f.engine.NextUndoLabel() == std::optional<std::string>("Edit A"));
+}
+
+TEST_CASE("undo: right after an edit, the edit is sent first and then undone") {
+  Fixture f;
+  f.PublishedHost();
+  f.project.undoLabel = "Quick";
+  f.project.Edit(kA, "TRACK A v2\n");
+  f.engine.Undo();  // before the edit was sent
+  f.Tick();
+  f.GrantLocks();
+  f.Tick();
+  auto edit = f.AckSubmit(7);
+  CHECK(edit["ops"][0]["kind"] == "edit");
+  for (int i = 0; i < 3; ++i) {
+    f.Tick();
+    f.GrantLocks();
+  }
+  // v1 is the state the session had before: still known locally as a server state? No, so
+  // it is fetched.
+  Serve(f, {"TRACK A v1\n"});
+  f.Tick();
+  f.GrantLocks();
+  f.Tick();
+  auto undo = f.AckSubmit(8);
+  CHECK(undo["ops"][0]["kind"] == "undo");
+  CHECK(undo["ops"][0]["reverts_op_id"] == edit["ops"][0]["op_id"]);
+  CHECK(f.project.State(kA) == "TRACK A v1\n");
+}
+
+TEST_CASE("undo: refused when someone else changed the object since") {
+  Fixture f;
+  f.PublishedHost();
+  EditAndAck(f, "TRACK A v2\n", 7, "Mine");
+  f.Broadcast(8, "track", kA, "edit", "TRACK A v2\n", "TRACK A v3\n");
+  f.Tick();
+  f.engine.Undo();
+  f.Tick();
+  f.Tick();
+  CHECK(f.Told("Other changed track:" + kA + " since"));
+  CHECK(f.t.Take("op.submit").empty());
+  CHECK(!f.engine.RevertInProgress());
+  CHECK(f.project.State(kA) == "TRACK A v3\n");
+}
+
+TEST_CASE("undo: refused while someone else holds the object") {
+  Fixture f;
+  f.PublishedHost();
+  EditAndAck(f, "TRACK A v2\n", 7, "Mine");
+  for (int i = 0; i < 15; ++i) f.Tick();  // my lock is released after the grace period
+  f.Server({{"type", "lock.changed"}, {"v", 1}, {"changes", json::array({{{"object", TrackRef(kA)}, {"holder", "other"}}})}});
+  f.engine.Undo();
+  for (int i = 0; i < 3; ++i) {
+    f.Tick();
+    Serve(f, {"TRACK A v1\n"});
+  }
+  CHECK(f.Told("Other is editing track:" + kA));
+  CHECK(f.t.Take("op.submit").empty());
+  CHECK(f.project.State(kA) == "TRACK A v2\n");
+}
+
+TEST_CASE("undo: nothing to undo, and the first publish cannot be undone") {
+  Fixture f;
+  f.PublishedHost();
+  f.Tick();
+  f.engine.Undo();
+  f.Tick();
+  CHECK(f.Told("Cannot undo sharing the project with the session."));
+  CHECK(!f.engine.RevertInProgress());
+
+  Fixture g;
+  auto req = g.Connect("me", false);
+  g.Snapshot(req, 0, json::array());
+  g.Tick();
+  g.engine.Redo();
+  g.Tick();
+  CHECK(g.Told("Cannot redo now") || g.Told("Nothing to redo."));
+}
+
+TEST_CASE("undo: a rejected undo puts the server's state back") {
+  Fixture f;
+  f.PublishedHost();
+  EditAndAck(f, "TRACK A v2\n", 7, "Mine");
+  f.engine.Undo();
+  for (int i = 0; i < 3; ++i) {
+    f.Tick();
+    f.GrantLocks();
+    Serve(f, {"TRACK A v1\n"});
+  }
+  auto subs = f.t.Take("op.submit");
+  CHECK(subs.size() == 1);
+  CHECK(f.project.State(kA) == "TRACK A v1\n");
+  f.Server({{"type", "op.reject"}, {"id", subs.at(0)["id"]}, {"v", 1}, {"tx_id", subs.at(0)["tx_id"]},
+            {"reason", "invalid"}, {"message", "nope"}});
+  f.Tick();
+  CHECK(f.project.State(kA) == "TRACK A v2\n");
+  CHECK(f.Told("Undo of \"Mine\" did not go through: invalid (nope)"));
+}
+
+TEST_CASE("undo: an undone track creation deletes the track, redo brings it back") {
+  Fixture f;
+  f.PublishedHost();
+  f.project.undoLabel = "Insert track";
+  f.project.AddTrack(kC, "TRACK C\n");
+  f.Tick();
+  f.GrantLocks();
+  f.Tick();
+  f.GrantLocks();
+  f.Tick();
+  auto add = f.AckSubmit(7);
+  CHECK(add["ops"].size() == 2);  // tracklist + track C
+  f.Tick();
+
+  f.engine.Undo();
+  for (int i = 0; i < 3; ++i) {
+    f.Tick();
+    f.GrantLocks();
+    Serve(f, {reacollab::state::FormatTrackList({{kA, 0}, {kB, 0}})});
+  }
+  auto undo = f.AckSubmit(9);
+  CHECK(undo["ops"].size() == 2);
+  CHECK(f.OpFor(undo, "track", kC)["after_hash"].is_null());
+  CHECK(f.project.Find(kC) == f.project.tracks.end());
+  f.Tick();
+  f.Tick();
+  CHECK(f.t.Take("op.submit").empty());
+
+  f.engine.Redo();
+  for (int i = 0; i < 3; ++i) {
+    f.Tick();
+    f.GrantLocks();
+    Serve(f, {"TRACK C\n", reacollab::state::FormatTrackList({{kA, 0}, {kB, 0}, {kC, 0}})});
+  }
+  auto redo = f.AckSubmit(11);
+  CHECK(f.OpFor(redo, "track", kC)["before_hash"].is_null());
+  CHECK(f.project.State(kC) == "TRACK C\n");
+}
+
+TEST_CASE("restore: puts every changed object back to its state at that point") {
+  Fixture f;
+  f.PublishedHost();
+  EditAndAck(f, "TRACK A v2\n", 7, "Edit A");
+  f.Broadcast(8, "track", kB, "edit", "TRACK B v1\n", "TRACK B v2\n");
+  f.Tick();
+
+  f.engine.RestoreTo(6, "Published");
+  f.Tick();
+  auto reqs = f.t.Take("state.request");
+  CHECK(reqs.size() == 1 && reqs[0]["seq"] == 6);
+  json objects = json::array();
+  for (const auto& [key, lo] : f.project.ReadAll()) {
+    std::string h = Sha256Hex(lo.state);
+    if (lo.object.type == "track") h = Sha256Hex(lo.object.id == kA ? "TRACK A v1\n" : "TRACK B v1\n");
+    objects.push_back({{"object", Ref(lo.object.type, lo.object.id)}, {"hash", h}, {"seq", 1}});
+  }
+  f.Server({{"type", "state.result"}, {"id", reqs.at(0)["id"]}, {"v", 1}, {"seq", 6}, {"objects", objects}});
+  for (int i = 0; i < 3; ++i) {
+    f.Tick();
+    f.GrantLocks();
+    Serve(f, {"TRACK A v1\n", "TRACK B v1\n"});
+  }
+  auto sub = f.AckSubmit(9);
+  CHECK(sub["ops"].size() == 2);
+  CHECK(sub["label"] == "Restore to #6 (Published)");
+  CHECK(f.OpFor(sub, "track", kA)["kind"] == "restore");
+  CHECK(f.OpFor(sub, "track", kB)["before_hash"] == Sha256Hex("TRACK B v2\n"));
+  CHECK(f.project.State(kA) == "TRACK A v1\n");
+  CHECK(f.project.State(kB) == "TRACK B v1\n");
+  // A restore is a change of mine: it can be undone.
+  f.Tick();
+  CHECK(f.engine.NextUndoLabel() == std::optional<std::string>("Restore to #6 (Published)"));
+}
+
+TEST_CASE("restore: refused while someone else holds a changed object") {
+  Fixture f;
+  f.PublishedHost();
+  f.Broadcast(7, "track", kB, "edit", "TRACK B v1\n", "TRACK B v2\n");
+  f.Server({{"type", "lock.changed"}, {"v", 1}, {"changes", json::array({{{"object", TrackRef(kB)}, {"holder", "other"}}})}});
+  f.Tick();
+  f.engine.RestoreTo(6, "");
+  f.Tick();
+  auto reqs = f.t.Take("state.request");
+  json objects = json::array();
+  for (const auto& [key, lo] : f.project.ReadAll()) {
+    std::string h = Sha256Hex(lo.state);
+    if (lo.object.id == kB) h = Sha256Hex("TRACK B v1\n");
+    objects.push_back({{"object", Ref(lo.object.type, lo.object.id)}, {"hash", h}, {"seq", 1}});
+  }
+  f.Server({{"type", "state.result"}, {"id", reqs.at(0)["id"]}, {"v", 1}, {"seq", 6}, {"objects", objects}});
+  for (int i = 0; i < 3; ++i) {
+    f.Tick();
+    Serve(f, {"TRACK B v1\n"});
+  }
+  CHECK(f.Told("Restoring the project did not go through: Other is editing track:" + kB));
+  CHECK(f.t.Take("op.submit").empty());
 }

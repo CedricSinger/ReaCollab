@@ -550,6 +550,67 @@ func TestReconnectSyncSince(t *testing.T) {
 	bob.expect(protocol.TypeSyncSnapshot, &snap)
 }
 
+func TestHistoryAndState(t *testing.T) {
+	e := newEnv(t, session.Options{})
+	alice, _ := e.join("demo", "Alice", "pw", true)
+	bob, _ := e.join("demo", "Bob", "pw", false)
+
+	alice.lock(track(1))
+	alice.send(protocol.TypeOpSubmit, protocol.OpSubmit{TxID: "tx1", Label: "Add track", Ops: []protocol.Op{{
+		OpID: "a1", Kind: "create", ObjectType: "track", ObjectID: track(1).ID,
+		AfterHash: ptr(sha("v1")), AfterState: ptr("v1"),
+	}}})
+	alice.expect(protocol.TypeOpAck, nil)
+	var bc protocol.OpBroadcast
+	bob.expect(protocol.TypeOpBroadcast, &bc)
+	if bc.Label != "Add track" {
+		t.Fatalf("broadcast label = %q", bc.Label)
+	}
+	alice.send(protocol.TypeOpSubmit, protocol.OpSubmit{TxID: "tx2", Label: "Volume", Ops: []protocol.Op{{
+		OpID: "a2", Kind: "edit", ObjectType: "track", ObjectID: track(1).ID,
+		BeforeHash: ptr(sha("v1")), AfterHash: ptr(sha("v2")), AfterState: ptr("v2"),
+	}}})
+	alice.expect(protocol.TypeOpAck, nil)
+	bob.expect(protocol.TypeOpBroadcast, nil)
+
+	// Bob cannot undo Alice's change (he would need her lock anyway; take it first).
+	alice.send(protocol.TypeLockRelease, protocol.LockRelease{Objects: []protocol.ObjectRef{track(1)}})
+	bob.expect(protocol.TypeLockChanged, nil)
+	bob.lock(track(1))
+	bob.send(protocol.TypeOpSubmit, protocol.OpSubmit{TxID: "tx3", Ops: []protocol.Op{{
+		OpID: "b1", Kind: "undo", ObjectType: "track", ObjectID: track(1).ID, RevertsOpID: ptr("a2"),
+		BeforeHash: ptr(sha("v2")), AfterHash: ptr(sha("v1")),
+	}}})
+	var rej protocol.OpReject
+	bob.expect(protocol.TypeOpReject, &rej)
+	if rej.Reason != protocol.RejectInvalid {
+		t.Fatalf("reject = %+v", rej)
+	}
+
+	bob.send(protocol.TypeHistoryReq, protocol.HistoryRequest{Limit: 1})
+	var hr protocol.HistoryResult
+	bob.expect(protocol.TypeHistoryRes, &hr)
+	if !hr.More || len(hr.Transactions) != 1 || hr.Transactions[0].Label != "Volume" || hr.Transactions[0].Ops[0].AfterState != nil {
+		t.Fatalf("history = %+v", hr)
+	}
+	bob.send(protocol.TypeHistoryReq, protocol.HistoryRequest{BeforeSeq: 2, Limit: 10})
+	bob.expect(protocol.TypeHistoryRes, &hr)
+	if hr.More || len(hr.Transactions) != 1 || hr.Transactions[0].TxID != "tx1" {
+		t.Fatalf("older history = %+v", hr)
+	}
+	bob.send(protocol.TypeHistoryReq, protocol.HistoryRequest{Limit: 0})
+	bob.expect(protocol.TypeError, nil)
+
+	bob.send(protocol.TypeStateReq, protocol.StateRequest{Seq: 1})
+	var st protocol.StateResult
+	bob.expect(protocol.TypeStateRes, &st)
+	if st.Seq != 1 || len(st.Objects) != 1 || st.Objects[0].Hash != sha("v1") {
+		t.Fatalf("state = %+v", st)
+	}
+	bob.send(protocol.TypeStateReq, protocol.StateRequest{Seq: 3})
+	bob.expect(protocol.TypeError, nil)
+}
+
 func TestHeartbeatTimeoutReleasesLocks(t *testing.T) {
 	// The timeout must be long enough for Bob's reconnect below, also on slow CI
 	// runners with the race detector.

@@ -16,13 +16,23 @@ namespace reacollab::plugin {
 namespace {
 
 constexpr const char* kExtSection = "ReaCollab";
-constexpr const char* kShowWindowId = "REACOLLAB_SHOW_WINDOW";
-constexpr const char* kShowWindowName = "ReaCollab: Show window";
 constexpr double kProjectPollInterval = 0.25;  // safety net in addition to control surface events
 
 std::unique_ptr<App> g_app;
-custom_action_register_t g_showWindowAction{0, kShowWindowId, kShowWindowName, nullptr};
-int g_showWindowCmd = 0;
+
+// Actions in the main section. Ids are stable: users bind shortcuts to them (Ctrl+Z / Cmd+Z
+// to ReaCollab: Undo, see README).
+struct Action {
+  custom_action_register_t reg;
+  void (App::*run)();
+  int cmd = 0;
+};
+Action g_actions[] = {
+    {{0, "REACOLLAB_SHOW_WINDOW", "ReaCollab: Show window", nullptr}, &App::ToggleWindow},
+    {{0, "REACOLLAB_SHOW_HISTORY", "ReaCollab: Show history", nullptr}, &App::ToggleHistory},
+    {{0, "REACOLLAB_UNDO", "ReaCollab: Undo", nullptr}, &App::Undo},
+    {{0, "REACOLLAB_REDO", "ReaCollab: Redo", nullptr}, &App::Redo},
+};
 
 void OnTimerThunk() {
   if (g_app) g_app->OnTimer();
@@ -30,10 +40,16 @@ void OnTimerThunk() {
 
 bool OnAction(KbdSectionInfo* sec, int command, int, int, int, HWND) {
   if (sec && sec->uniqueID != 0) return false;  // main section only
-  if (g_app && g_showWindowCmd != 0 && command == g_showWindowCmd) {
-    g_app->ToggleWindow();
-    return true;
-  }
+  if (!g_app || command == 0) return false;
+  for (auto& a : g_actions)
+    if (a.cmd == command) {
+      try {
+        ((*g_app).*a.run)();
+      } catch (...) {
+        // never throw into REAPER
+      }
+      return true;
+    }
   return false;
 }
 
@@ -109,8 +125,10 @@ void App::Destroy() {
 }
 
 bool App::Register(reaper_plugin_info_t* rec) {
-  g_showWindowCmd = rec->Register("custom_action", &g_showWindowAction);
-  if (g_showWindowCmd == 0) return false;
+  for (auto& a : g_actions) {
+    a.cmd = rec->Register("custom_action", &a.reg);
+    if (a.cmd == 0) return false;
+  }
   rec->Register("hookcommand2", reinterpret_cast<void*>(&OnAction));
   rec->Register("timer", reinterpret_cast<void*>(&OnTimerThunk));
   surface_ = std::make_unique<ControlSurface>(*this);
@@ -124,10 +142,11 @@ void App::Unregister() {
   if (surface_) plugin_register("-csurf_inst", surface_.get());
   plugin_register("-timer", reinterpret_cast<void*>(&OnTimerThunk));
   plugin_register("-hookcommand2", reinterpret_cast<void*>(&OnAction));
-  if (g_showWindowCmd != 0) {
-    plugin_register("-custom_action", &g_showWindowAction);
-    g_showWindowCmd = 0;
-  }
+  for (auto& a : g_actions)
+    if (a.cmd != 0) {
+      plugin_register("-custom_action", &a.reg);
+      a.cmd = 0;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -185,6 +204,42 @@ void App::SyncProjectState(double now) {
 }
 
 void App::ToggleWindow() { window_->Toggle(); }
+void App::ToggleHistory() { window_->ToggleHistory(); }
+
+bool App::InSession() const {
+  const ConnState s = client_.State();
+  return s != ConnState::Disconnected && s != ConnState::Failed;
+}
+
+// In a session, REAPER's own undo would only be detected as a new change (and reverted on
+// tracks someone else holds), so ReaCollab undoes through the shared history. Outside of a
+// session these actions are plain REAPER undo/redo.
+void App::Undo() {
+  if (InSession()) engine_.Undo();
+  else Undo_DoUndo2(nullptr);
+}
+
+void App::Redo() {
+  if (InSession()) engine_.Redo();
+  else Undo_DoRedo2(nullptr);
+}
+
+void App::RestoreTo(int64_t seq, const std::string& label) { engine_.RestoreTo(seq, label); }
+void App::LoadOlderHistory() { engine_.LoadOlderHistory(); }
+
+std::string App::ObjectName(const proto::ObjectRef& o) const {
+  if (o.type == "track") {
+    for (const auto& t : tracks_)
+      if (t.guid == o.id) return "Track " + std::to_string(t.index) + (t.name.empty() ? "" : " \"" + t.name + "\"");
+    return "deleted track";
+  }
+  if (o.type == "master") return "Master";
+  if (o.type == "tracklist") return "Track list";
+  if (o.type == "tempo") return "Tempo map";
+  if (o.type == "markers") return "Markers";
+  if (o.type == "project") return "Project settings";
+  return o.Key();
+}
 
 std::string App::Connect(const Settings& s) {
   const auto url = NormalizeServerUrl(s.server);
@@ -261,6 +316,19 @@ std::string App::StatusJson() const {
                {"deferring", engine_.Deferring()},
                {"defer_mode", ToString(engine_.GetDeferMode())},
                {"busy", engine_.Busy()}};
+  const auto undo = engine_.NextUndoLabel();
+  const auto redo = engine_.NextRedoLabel();
+  const auto revert = engine_.RevertInProgress();
+  j["history"] = {{"loaded", engine_.History().Size()},
+                  {"more", engine_.History().More()},
+                  {"can_undo", undo.has_value()},
+                  {"undo_label", undo.value_or("")},
+                  {"can_redo", redo.has_value()},
+                  {"redo_label", redo.value_or("")},
+                  {"running", !revert                                       ? ""
+                              : *revert == SyncEngine::RevertKind::Undo ? "undo"
+                              : *revert == SyncEngine::RevertKind::Redo ? "redo"
+                                                                        : "restore"}};
   const auto mp = media_.Progress();
   j["media"] = {{"folder", media_.Root()},
                 {"uploads", mp.uploads},

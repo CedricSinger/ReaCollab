@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### M6 – History & collab undo/redo
+- Shared history: transactions carry a label (REAPER's undo description at the time of the change) that the server stores; `history.request` pages through the log (newest first, 200 per page) and `state.request` returns the state of every object after a given seq. The client keeps a mirror of the loaded history, fed by its own acks, broadcasts and catch-up transactions.
+- Undo steps: consecutive changes of one person with the same label and the same objects within 3 s form one step (e.g. a fader drag). Each person has their own undo and redo stack, derived from the history, so they are the same on every machine and after a restart.
+- Actions **ReaCollab: Undo** / **ReaCollab: Redo**: revert your own latest step for everyone (as `undo` / `redo` transactions with `reverts_op_id`); refused with a notice naming who changed an object since, or who is editing it. Unsent changes are sent first, so undo right after an edit undoes that edit. A new change clears the redo stack. Outside of a session they run REAPER's undo/redo.
+- **ReaCollab: Show history** window: time, person, change, objects; undone steps are marked; undo/redo buttons; **Restore** puts every changed object back to its state after an entry (needs those objects to be free; the restore is undoable); older entries load on demand.
+- Server: schema version 2 (label column, migrated automatically); `reverts_op_id` must name an op of the same author on the same object, so nobody can undo someone else's change.
+- `ReaCollab_GetStatus` reports `history` (loaded entries, next undo/redo label, running undo/redo/restore).
+- Tests: history mirror (grouping, stacks, pages, partial history), engine undo/redo/restore with the fake project (edit right before undo, refusals, rejects, created tracks, restore), server store and WebSocket tests (history paging, state at a seq, revert rules, migration from v1); the network test runs undo, redo, a refused undo, a restore and a fresh client loading the history against the real server; the host test checks the new actions and the fallback to REAPER's undo.
+- Not yet verified in REAPER itself; REAPER's undo description as label is best effort (not every change makes an undo point).
+
 ### M5 – Sessions & media
 - Audio (and other media) files are transferred: paths in tracks are replaced by references to the file's content (SHA-256), files are uploaded before the change that uses them and downloaded by everyone else into the media folder (`<media folder>/<session>/media/<hash>/<name>`). The host keeps using their own files.
 - Changes are applied without waiting for their media (items show as offline) and applied again once the file is there.

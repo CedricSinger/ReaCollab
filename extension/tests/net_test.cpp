@@ -190,6 +190,96 @@ void SyncScenario(const ServerUrl& url, const std::string& session) {
   alice.client.Disconnect();
 }
 
+bool Told(const SyncPeer& p, const std::string& part) {
+  for (const auto& n : p.client.Notices())
+    if (n.text.find(part) != std::string::npos) return true;
+  return false;
+}
+
+// M6: shared history, collab undo/redo and restore against the real server.
+void HistoryScenario(const ServerUrl& url, const std::string& session) {
+  const std::string kA = "{00000000-0000-0000-0000-0000000000A2}";
+  const std::string kB = "{00000000-0000-0000-0000-0000000000B2}";
+  SessionClient::Timing timing;
+  timing.releaseGrace = 0.3;
+  SyncEngine::Timing st;
+  st.debounce = 0.05;
+  SyncPeer alice(timing, st, url.http), bob(timing, st, url.http);
+  alice.project.tracks = {{kA, 0, "TRACK A v1\n"}, {kB, 0, "TRACK B v1\n"}};
+
+  alice.client.Connect({url.ws, session, "Alice", "pw", "", /*create=*/true});
+  EXPECT(WaitSync({&alice}, [&] { return alice.Settled() && alice.engine.Seq() >= 6; }));
+  const int64_t published = alice.engine.Seq();
+  bob.client.Connect({url.ws, session, "Bob", "pw"});
+  EXPECT(WaitSync({&alice, &bob}, [&] { return bob.Settled() && bob.project.State(kA) == "TRACK A v1\n"; }));
+
+  // Alice edits A twice (two steps: the second comes after the group window... same label
+  // and objects within 3 s would be one step, so the labels differ).
+  alice.project.undoLabel = "Volume A";
+  alice.project.Edit(kA, "TRACK A v2\n");
+  EXPECT(WaitSync({&alice, &bob}, [&] { return bob.project.State(kA) == "TRACK A v2\n" && alice.Settled(); }));
+  alice.project.undoLabel = "Pan A";
+  alice.project.Edit(kA, "TRACK A v3\n");
+  EXPECT(WaitSync({&alice, &bob}, [&] { return bob.project.State(kA) == "TRACK A v3\n" && alice.Settled(); }));
+  EXPECT(alice.engine.NextUndoLabel() == std::optional<std::string>("Pan A"));
+  EXPECT(!bob.engine.NextUndoLabel());  // Bob has no changes of his own
+
+  // Undo twice, redo once: everyone follows.
+  alice.engine.Undo();
+  EXPECT(WaitSync({&alice, &bob}, [&] { return bob.project.State(kA) == "TRACK A v2\n" && alice.Settled(); }));
+  alice.engine.Undo();
+  EXPECT(WaitSync({&alice, &bob}, [&] {
+    return bob.project.State(kA) == "TRACK A v1\n" && alice.Settled() && !alice.engine.RevertInProgress();
+  }));
+  EXPECT(alice.project.State(kA) == "TRACK A v1\n");
+  EXPECT(alice.engine.NextRedoLabel() == std::optional<std::string>("Volume A"));
+  alice.engine.Redo();
+  EXPECT(WaitSync({&alice, &bob}, [&] { return bob.project.State(kA) == "TRACK A v2\n" && alice.Settled(); }));
+  EXPECT(bob.engine.History().Rows().size() == alice.engine.History().Rows().size());
+
+  // Bob changes A: Alice's undo is refused and says why.
+  bob.client.SetSelectedTracks({kA});
+  EXPECT(WaitSync({&alice, &bob}, [&] { return bob.client.HoldsLock(ObjectRef::Track(kA)); }));
+  bob.project.undoLabel = "Bob's edit";
+  bob.project.Edit(kA, "TRACK A by Bob\n");
+  EXPECT(WaitSync({&alice, &bob}, [&] { return alice.project.State(kA) == "TRACK A by Bob\n" && bob.Settled(); }));
+  alice.engine.Undo();
+  EXPECT(WaitSync({&alice, &bob}, [&] { return Told(alice, "Bob changed"); }));
+  EXPECT(alice.project.State(kA) == "TRACK A by Bob\n");
+
+  // Restore to right after publishing: Bob lets go of A first.
+  bob.client.SetSelectedTracks({});
+  EXPECT(WaitSync({&alice, &bob}, [&] { return !alice.client.LockHolder(ObjectRef::Track(kA)); }));
+  alice.engine.RestoreTo(published, "Published");
+  EXPECT(WaitSync({&alice, &bob}, [&] {
+    return bob.project.State(kA) == "TRACK A v1\n" && alice.Settled() && !alice.engine.RevertInProgress();
+  }));
+  EXPECT(alice.project.State(kA) == "TRACK A v1\n");
+  EXPECT(alice.engine.NextUndoLabel() == std::optional<std::string>("Restore to #" + std::to_string(published) +
+                                                                     " (Published)"));
+
+  // A new client loads the history (with labels) from the server.
+  SyncPeer carol(timing, st, url.http);
+  carol.client.Connect({url.ws, session, "Carol", "pw"});
+  EXPECT(WaitSync({&alice, &carol}, [&] { return carol.Settled() && !carol.engine.HistoryLoading() &&
+                                                 carol.engine.History().Size() > 0; }));
+  const auto& rows = carol.engine.History().Rows();
+  EXPECT(rows.size() == alice.engine.History().Rows().size());
+  bool sawUndo = false, sawPan = false;
+  for (const auto& r : rows) {
+    if (r.kind == history::TxKind::Undo) sawUndo = true;
+    if (r.label == "Pan A") sawPan = true;
+  }
+  EXPECT(sawUndo && sawPan);
+  // Alice's stacks look the same from Carol's side.
+  EXPECT(carol.engine.History().NextUndo(alice.client.UserId()) &&
+         carol.engine.History().NextUndo(alice.client.UserId())->label == alice.engine.NextUndoLabel());
+
+  carol.client.Disconnect();
+  bob.client.Disconnect();
+  alice.client.Disconnect();
+}
+
 std::string RandomBytes(size_t n, uint32_t seed) {
   std::mt19937 rng(seed);
   std::string s(n, '\0');
@@ -366,6 +456,7 @@ int main() {
 
   SyncScenario(*url, session + "-sync");
   MediaScenario(*url, session + "-media");
+  HistoryScenario(*url, session + "-history");
 
   std::printf("%s\n", g_failures == 0 ? "net test passed" : "net test FAILED");
   return g_failures == 0 ? 0 : 1;

@@ -194,3 +194,144 @@ func TestPersistsOnDisk(t *testing.T) {
 		t.Fatalf("reopened: %+v %v", sess, err)
 	}
 }
+
+func TestHistoryAndLabels(t *testing.T) {
+	s := newStore(t)
+	// tx1: seqs 1-2, tx2..tx5: one op each (seqs 3-6).
+	if _, err := s.CommitLabeled(ctx, "demo", "alice", "tx1", "Add tracks",
+		[]protocol.Op{op("o1", "create", trk, nil, h('a')), op("o2", "create", trk2, nil, h('b'))}, now); err != nil {
+		t.Fatal(err)
+	}
+	prev := h('a')
+	for i, c := range []byte{'c', 'd', 'e', 'f'} {
+		id := string(rune('2' + i))
+		if _, err := s.Commit(ctx, "demo", "bob", "tx"+id, []protocol.Op{op("o"+id+"x", "edit", trk, prev, h(c))}, now); err != nil {
+			t.Fatal(err)
+		}
+		prev = h(c)
+	}
+
+	txs, more, err := s.History(ctx, "demo", 0, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !more || len(txs) != 2 || txs[0].TxID != "tx4" || txs[1].TxID != "tx5" || txs[1].Ops[0].Seq != 6 {
+		t.Fatalf("newest page: more=%v %+v", more, txs)
+	}
+	txs, more, _ = s.History(ctx, "demo", txs[0].Ops[0].Seq, 10)
+	if more || len(txs) != 3 || txs[0].TxID != "tx1" || len(txs[0].Ops) != 2 || txs[0].Label != "Add tracks" {
+		t.Fatalf("older page: more=%v %+v", more, txs)
+	}
+	if txs[1].Label != "" {
+		t.Fatalf("unlabeled tx has label %q", txs[1].Label)
+	}
+	txs, more, _ = s.History(ctx, "demo", 1, 10)
+	if more || len(txs) != 0 {
+		t.Fatalf("before the first: more=%v %+v", more, txs)
+	}
+	since, _ := s.OpsSince(ctx, "demo", 0, 100)
+	if since[0].Label != "Add tracks" {
+		t.Fatalf("OpsSince label = %q", since[0].Label)
+	}
+}
+
+func TestStateAt(t *testing.T) {
+	s := newStore(t)
+	s.Commit(ctx, "demo", "alice", "tx1", []protocol.Op{op("o1", "create", trk, nil, h('a')), op("o2", "create", trk2, nil, h('b'))}, now)
+	s.Commit(ctx, "demo", "alice", "tx2", []protocol.Op{op("o3", "edit", trk, h('a'), h('c'))}, now)
+	s.Commit(ctx, "demo", "alice", "tx3", []protocol.Op{op("o4", "delete", trk2, h('b'), nil)}, now)
+
+	check := func(seq int64, want map[string]string) {
+		t.Helper()
+		got, err := s.StateAt(ctx, "demo", seq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := map[string]string{}
+		for _, o := range got {
+			m[o.Object.ID] = o.Hash
+		}
+		if len(m) != len(want) {
+			t.Fatalf("seq %d: %v, want %v", seq, m, want)
+		}
+		for k, v := range want {
+			if m[k] != v {
+				t.Fatalf("seq %d: %v, want %v", seq, m, want)
+			}
+		}
+	}
+	check(0, map[string]string{})
+	check(2, map[string]string{trk.ID: *h('a'), trk2.ID: *h('b')})
+	check(3, map[string]string{trk.ID: *h('c'), trk2.ID: *h('b')})
+	check(4, map[string]string{trk.ID: *h('c')})
+}
+
+func TestRevertsOnlyOwnOpsOfTheSameObject(t *testing.T) {
+	s := newStore(t)
+	s.Commit(ctx, "demo", "alice", "tx1", []protocol.Op{op("o1", "create", trk, nil, h('a')), op("o2", "create", trk2, nil, h('b'))}, now)
+	s.Commit(ctx, "demo", "alice", "tx2", []protocol.Op{op("o3", "edit", trk, h('a'), h('c'))}, now)
+
+	revert := func(id, author string, o protocol.ObjectRef, before, after *string, reverts string) error {
+		u := op(id, "undo", o, before, after)
+		u.RevertsOpID = &reverts
+		_, err := s.Commit(ctx, "demo", author, "tx-"+id, []protocol.Op{u}, now)
+		return err
+	}
+	if err := revert("u1", "bob", trk, h('c'), h('a'), "o3"); !errors.Is(err, ErrBadRevert) {
+		t.Fatalf("someone else's op: %v", err)
+	}
+	if err := revert("u2", "alice", trk2, h('b'), h('a'), "o3"); !errors.Is(err, ErrBadRevert) {
+		t.Fatalf("other object: %v", err)
+	}
+	if err := revert("u3", "alice", trk, h('c'), h('a'), "o3"); err != nil {
+		t.Fatalf("own op: %v", err)
+	}
+}
+
+func TestMigratesSchemaV1(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v1.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Turn it into a v1 database: ops without the label column.
+	for _, stmt := range []string{
+		`ALTER TABLE ops DROP COLUMN label`,
+		`PRAGMA user_version = 1`,
+	} {
+		if _, err := s.db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.CreateSession(ctx, "demo", "hash", now)
+	if _, err := s.db.Exec(`INSERT INTO ops (session, seq, tx_id, op_id, author, ts, kind, object_type, object_id, after_hash)
+		VALUES ('demo', 1, 'tx1', 'o1', 'alice', ?, 'create', 'track', ?, ?)`, fmtTime(now), trk.ID, *h('a')); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`INSERT INTO objects (session, object_type, object_id, hash, seq) VALUES ('demo', 'track', ?, ?, 1)`,
+		trk.ID, *h('a')); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE sessions SET seq = 1`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var v int
+	s.db.QueryRow(`PRAGMA user_version`).Scan(&v)
+	if v != schemaVersion {
+		t.Fatalf("user_version = %d", v)
+	}
+	txs, _, err := s.History(ctx, "demo", 0, 10)
+	if err != nil || len(txs) != 1 || txs[0].Label != "" {
+		t.Fatalf("old ops after migration: %+v %v", txs, err)
+	}
+	if _, err := s.CommitLabeled(ctx, "demo", "alice", "tx2", "Edit", []protocol.Op{op("o2", "edit", trk, h('a'), h('b'))}, now); err != nil {
+		t.Fatal(err)
+	}
+}

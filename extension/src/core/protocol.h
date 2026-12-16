@@ -83,23 +83,29 @@ struct Error {
 // One object change (state-based, see ARCHITECTURE.md §5.3).
 struct Op {
   std::string opId;
-  std::string kind;  // create | edit | delete (undo/redo/restore: M6)
+  std::string kind;  // create | edit | delete | undo | redo | restore
   ObjectRef object;
   std::optional<std::string> beforeHash;
   std::optional<std::string> afterHash;
   std::optional<std::string> afterState;  // inline state (optional)
   std::vector<std::string> mediaRefs;     // hashes of the media the state references
+  std::optional<std::string> revertsOpId;  // undo / redo
   int64_t seq = 0;                        // assigned by the server
 };
+
+inline constexpr size_t kMaxLabel = 256;  // bytes
 
 struct Transaction {
   std::string txId;
   std::string author;
+  std::string ts;     // RFC 3339, from the server
+  std::string label;  // e.g. REAPER's undo description; may be empty
   std::vector<Op> ops;
 };
 
 struct OpAck {
   std::string txId;
+  std::string ts;
   std::vector<int64_t> seqs;
 };
 
@@ -133,6 +139,12 @@ struct SyncOps {
   std::vector<Transaction> transactions;
 };
 
+// history.result: transactions in increasing seq; `more`: older ones exist.
+struct HistoryPage {
+  std::vector<Transaction> transactions;
+  bool more = false;
+};
+
 // Parsed envelope of an incoming message. `body` holds the full message.
 struct Incoming {
   std::string type;
@@ -151,8 +163,11 @@ std::string MakeLockRequest(const std::string& id, const std::vector<ObjectRef>&
                             int64_t ttlMs = 0, bool atomic = false);
 std::string MakeLockRelease(const std::string& id, const std::vector<ObjectRef>& objs);
 std::string MakePresence(const Presence& p);
-std::string MakeOpSubmit(const std::string& id, const std::string& txId, const std::vector<Op>& ops);
+std::string MakeOpSubmit(const std::string& id, const std::string& txId, const std::vector<Op>& ops,
+                         const std::string& label = {});
 std::string MakeSyncSince(const std::string& id, int64_t lastSeq);
+std::string MakeHistoryRequest(const std::string& id, int64_t beforeSeq, int limit);  // beforeSeq 0: newest
+std::string MakeStateRequest(const std::string& id, int64_t seq);
 
 // Deserializers (throw nlohmann::json::exception on malformed input).
 Welcome ParseWelcome(const json& j);
@@ -166,6 +181,11 @@ OpAck ParseOpAck(const json& j);
 OpReject ParseOpReject(const json& j);
 Snapshot ParseSnapshot(const json& j);
 SyncOps ParseSyncOps(const json& j);
+HistoryPage ParseHistoryResult(const json& j);
+Snapshot ParseStateResult(const json& j);  // same shape as a snapshot
+
+// Shortens a label to kMaxLabel bytes without cutting a UTF-8 sequence.
+std::string TruncateLabel(std::string label);
 
 // Random UUID v4 for tx_id / op_id.
 std::string NewUuid();

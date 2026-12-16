@@ -162,7 +162,8 @@ void SessionClient::OnMessage(const std::string& text) {
       for (auto& u : users_)
         if (u.id == id) u.presence = p;
     } else if (in->type == "op.ack" || in->type == "op.reject" || in->type == "op.broadcast" ||
-               in->type == "sync.ops" || in->type == "sync.snapshot") {
+               in->type == "sync.ops" || in->type == "sync.snapshot" || in->type == "history.result" ||
+               in->type == "state.result") {
       if (listener_) listener_->OnSessionMessage(*in);
     } else if (in->type == "error") {
       const auto e = proto::ParseError(in->body);
@@ -322,12 +323,12 @@ void SessionClient::HandleLockResult(const proto::Incoming& in) {
   if (listener_) listener_->OnLocksChanged();
 }
 
-std::string SessionClient::RequestLocks(const std::vector<ObjectRef>& objs, int64_t ttlMs, bool quiet) {
+std::string SessionClient::RequestLocks(const std::vector<ObjectRef>& objs, int64_t ttlMs, bool quiet, bool atomic) {
   const std::string id = NextId();
   for (const auto& o : objs) pendingKeys_.insert(o.Key());
   pendingRequests_[id] = objs;
   if (quiet) quietRequests_.insert(id);
-  Send(proto::MakeLockRequest(id, objs, ttlMs));
+  Send(proto::MakeLockRequest(id, objs, ttlMs, atomic));
   return id;
 }
 

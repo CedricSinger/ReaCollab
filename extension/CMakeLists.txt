@@ -81,6 +81,7 @@ add_library(reacollab_core STATIC
   src/core/chunk.cpp
   src/core/media.cpp
   src/core/project_state.cpp
+  src/core/history.cpp
   src/core/sync_engine.cpp
 )
 target_include_directories(reacollab_core PUBLIC

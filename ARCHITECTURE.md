@@ -236,6 +236,17 @@ Lock state is shown in the ReaImGui panel (list of tracks with owner name/color)
 
 ### Restore to point in history
 - "Restore project to transaction X" requires **all** locks to be free (or all other users to confirm via a prompt). Creates one `restore` transaction containing every changed object.
+  *(M6, changed)* Only the objects that differ from the state at X must be free (or held by the user restoring); locks on other objects do not matter. There is no confirmation prompt for the others: a restore is a normal transaction they see in the history, and it can be undone.
+
+*(M6)* Implementation notes (`core/history`, `core/sync_engine`, `ui/session_window`):
+- **Labels:** every transaction carries an optional `label`, REAPER's undo description (`Undo_CanUndo2`) when the change is detected. Best effort: not every change makes an undo point, so a label can be that of an earlier action. Undo/redo/restore transactions are labeled "Undo: …", "Redo: …", "Restore to #seq (…)".
+- **History mirror:** filled from `history.request` after joining (newest 200, more on demand from the history window), from acks of own transactions, broadcasts and `sync.ops`. A snapshot on reconnect clears it and loads it again (there may be a gap). At most 5000 transactions are kept.
+- **Undo steps** are derived from the mirror, the same on every client: consecutive transactions of one user with the same label and the same objects within 3 s form one step (one fader drag that was sent in several transactions). Per user there is a done stack and a redo stack; `undo` moves a step to the redo stack, `redo` back, any other transaction of that user clears the redo stack. Undo only reaches steps in the loaded history.
+- **Undo flow (engine):** unsent local changes are detected and sent first (Ctrl+Z right after an edit undoes that edit). Then for each object of the step: its current hash must be the step's `after` (otherwise "X changed … since"; changes that arrived but are held back during playback count), the target states are fetched (or taken from the project if they are still there), locks are taken atomically (someone else holding one refuses the undo). The states are applied locally, then sent as one transaction of kind `undo` (`reverts_op_id`: the step's last op on that object; for `redo`: the undo's op). A reject puts the server's states back. Gives up after 15 s.
+- **Server rule:** `reverts_op_id` must name an op of the same author on the same object, so a client cannot undo someone else's change.
+- **Restore:** `state.request` returns every object's hash right after seq X; objects that differ are put back (tracks that did not exist are deleted, deleted ones created). Global objects are never deleted.
+- The history window (ReaImGui, own window in the same context) lists the newest 500 entries: time, person, change (undone steps marked), objects; undo/redo buttons; **Restore** per entry with a confirmation dialog.
+- Verify in REAPER: whether `InsertTrackAtIndex` / `DeleteTrack` while applying create REAPER undo points (they would show up in `Undo_CanUndo2` as labels of the next own change), and how the labels look for common actions.
 
 ---
 
@@ -341,6 +352,8 @@ If both have the plugin but versions differ, show a warning on the affected trac
 | S→C | `op.ack` / `op.reject` | assigned seqs, or reason (`lock`, `stale_before_hash`, `missing_state`, `missing_media`, `invalid`) |
 | S→all | `op.broadcast` | transaction with seqs |
 | C→S | `sync.since` | last seq → `sync.ops` or `sync.snapshot` |
+| C→S | `history.request` | older transactions with labels → `history.result` (M6) |
+| C→S | `state.request` | every object's hash after a seq → `state.result` (restore, M6) |
 | C↔S | `presence` | play state, cursor, selection |
 | S→all | `user.joined` / `user.left` | connection state of a user |
 | S→C | `error` | generic error with code |

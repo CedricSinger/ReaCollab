@@ -72,6 +72,7 @@ Op OpFrom(const json& j) {
   if (auto it = j.find("media_refs"); it != j.end() && it->is_array())
     for (const auto& h : *it)
       if (h.is_string()) op.mediaRefs.push_back(h.get<std::string>());
+  op.revertsOpId = OptStr(j, "reverts_op_id");
   op.seq = j.value("seq", int64_t{0});
   return op;
 }
@@ -135,9 +136,11 @@ std::string MakePresence(const Presence& p) {
   return j.dump();
 }
 
-std::string MakeOpSubmit(const std::string& id, const std::string& txId, const std::vector<Op>& ops) {
+std::string MakeOpSubmit(const std::string& id, const std::string& txId, const std::vector<Op>& ops,
+                         const std::string& label) {
   json j = Envelope("op.submit", id);
   j["tx_id"] = txId;
+  if (!label.empty()) j["label"] = label;
   json arr = json::array();
   for (const auto& op : ops) {
     json o{{"op_id", op.opId},           {"kind", op.kind},
@@ -145,6 +148,7 @@ std::string MakeOpSubmit(const std::string& id, const std::string& txId, const s
            {"before_hash", OptJson(op.beforeHash)}, {"after_hash", OptJson(op.afterHash)}};
     if (op.afterState) o["after_state"] = *op.afterState;
     if (!op.mediaRefs.empty()) o["media_refs"] = op.mediaRefs;
+    if (op.revertsOpId) o["reverts_op_id"] = *op.revertsOpId;
     arr.push_back(std::move(o));
   }
   j["ops"] = std::move(arr);
@@ -154,6 +158,19 @@ std::string MakeOpSubmit(const std::string& id, const std::string& txId, const s
 std::string MakeSyncSince(const std::string& id, int64_t lastSeq) {
   json j = Envelope("sync.since", id);
   j["last_seq"] = lastSeq;
+  return j.dump();
+}
+
+std::string MakeHistoryRequest(const std::string& id, int64_t beforeSeq, int limit) {
+  json j = Envelope("history.request", id);
+  j["before_seq"] = beforeSeq;
+  j["limit"] = limit;
+  return j.dump();
+}
+
+std::string MakeStateRequest(const std::string& id, int64_t seq) {
+  json j = Envelope("state.request", id);
+  j["seq"] = seq;
   return j.dump();
 }
 
@@ -187,6 +204,8 @@ Transaction ParseTransaction(const json& j) {
   Transaction t;
   t.txId = Str(j, "tx_id");
   t.author = Str(j, "author");
+  t.ts = Str(j, "ts");
+  t.label = Str(j, "label");
   t.ops = ListFrom<Op>(j, "ops", OpFrom);
   return t;
 }
@@ -194,6 +213,7 @@ Transaction ParseTransaction(const json& j) {
 OpAck ParseOpAck(const json& j) {
   OpAck a;
   a.txId = Str(j, "tx_id");
+  a.ts = Str(j, "ts");
   if (auto it = j.find("seqs"); it != j.end() && it->is_array()) a.seqs = it->get<std::vector<int64_t>>();
   return a;
 }
@@ -225,6 +245,23 @@ SyncOps ParseSyncOps(const json& j) {
   s.seq = j.value("seq", int64_t{0});
   s.transactions = ListFrom<Transaction>(j, "transactions", ParseTransaction);
   return s;
+}
+
+HistoryPage ParseHistoryResult(const json& j) {
+  HistoryPage p;
+  p.transactions = ListFrom<Transaction>(j, "transactions", ParseTransaction);
+  p.more = j.value("more", false);
+  return p;
+}
+
+Snapshot ParseStateResult(const json& j) { return ParseSnapshot(j); }
+
+std::string TruncateLabel(std::string label) {
+  if (label.size() <= kMaxLabel) return label;
+  size_t n = kMaxLabel;
+  while (n > 0 && (static_cast<unsigned char>(label[n]) & 0xc0) == 0x80) --n;  // continuation byte
+  label.resize(n);
+  return label;
 }
 
 std::string NewUuid() {

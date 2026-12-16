@@ -80,6 +80,9 @@ struct FakeProject : reacollab::Project {
 
   std::string DisplayName(const reacollab::proto::ObjectRef& o) override { return o.Key(); }
 
+  std::string undoLabel;
+  std::string UndoLabel() override { return undoLabel; }
+
   // User actions.
   std::vector<Track>::iterator Find(const std::string& guid) {
     return std::find_if(tracks.begin(), tracks.end(), [&](const Track& t) { return t.guid == guid; });

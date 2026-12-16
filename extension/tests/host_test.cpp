@@ -32,23 +32,32 @@ int g_failures = 0;
 constexpr int kFakeCommandId = 54321;
 
 std::map<std::string, void*> g_registered;  // name -> infostruct
-custom_action_register_t g_action{};
+std::map<std::string, std::pair<int, std::string>> g_actions;  // idStr -> (command id, name)
 int g_messageBoxes = 0;
+int g_nativeUndos = 0;
+int g_nativeRedos = 0;
 std::string g_lastMessage;
 
 using HookCommand2 = bool (*)(KbdSectionInfo*, int, int, int, int, HWND);
 
 int FakeRegister(const char* name, void* info) {
   std::string n = name;
+  if (n == "-custom_action") {
+    g_actions.erase(static_cast<custom_action_register_t*>(info)->idStr);
+    return 1;
+  }
   if (!n.empty() && n[0] == '-') {
     g_registered.erase(n.substr(1));
     return 1;
   }
-  g_registered[n] = info;
   if (n == "custom_action") {
-    g_action = *static_cast<custom_action_register_t*>(info);
-    return kFakeCommandId;
+    const auto* a = static_cast<custom_action_register_t*>(info);
+    if (a->uniqueSectionId != 0) return 0;
+    const int id = kFakeCommandId + int(g_actions.size());
+    g_actions[a->idStr] = {id, a->name};
+    return id;
   }
+  g_registered[n] = info;
   return 1;
 }
 
@@ -113,6 +122,9 @@ bool FakeSetTempoTimeSigMarker(ReaProject*, int, double, int, double, double, in
 void FakeSetTrackSelected(MediaTrack*, bool) {}
 bool FakeSetTrackStateChunk(MediaTrack*, const char*, bool) { return false; }
 void FakeTrackList_AdjustWindows(bool) {}
+const char* FakeUndo_CanUndo2(ReaProject*) { return nullptr; }
+int FakeUndo_DoUndo2(ReaProject*) { return ++g_nativeUndos, 1; }
+int FakeUndo_DoRedo2(ReaProject*) { return ++g_nativeRedos, 1; }
 void FakeUpdateArrange() {}
 void FakeUpdateTimeline() {}
 
@@ -161,6 +173,9 @@ void* FakeGetFunc(const char* name) {
       {"SetTrackSelected", reinterpret_cast<void*>(&FakeSetTrackSelected)},
       {"SetTrackStateChunk", reinterpret_cast<void*>(&FakeSetTrackStateChunk)},
       {"TrackList_AdjustWindows", reinterpret_cast<void*>(&FakeTrackList_AdjustWindows)},
+      {"Undo_CanUndo2", reinterpret_cast<void*>(&FakeUndo_CanUndo2)},
+      {"Undo_DoUndo2", reinterpret_cast<void*>(&FakeUndo_DoUndo2)},
+      {"Undo_DoRedo2", reinterpret_cast<void*>(&FakeUndo_DoRedo2)},
       {"UpdateArrange", reinterpret_cast<void*>(&FakeUpdateArrange)},
       {"UpdateTimeline", reinterpret_cast<void*>(&FakeUpdateTimeline)},
   };
@@ -213,10 +228,12 @@ int main(int argc, char** argv) {
   rec.GetFunc = &FakeGetFunc;
   EXPECT(entry(nullptr, &rec) == 1);
 
-  EXPECT(g_registered.count("custom_action") == 1);
-  EXPECT(g_action.uniqueSectionId == 0);
-  EXPECT(g_action.idStr && std::string(g_action.idStr) == "REACOLLAB_SHOW_WINDOW");
-  EXPECT(g_action.name && std::string(g_action.name) == "ReaCollab: Show window");
+  EXPECT(g_actions.size() == 4);
+  EXPECT(g_actions["REACOLLAB_SHOW_WINDOW"].second == "ReaCollab: Show window");
+  EXPECT(g_actions["REACOLLAB_SHOW_HISTORY"].second == "ReaCollab: Show history");
+  EXPECT(g_actions["REACOLLAB_UNDO"].second == "ReaCollab: Undo");
+  EXPECT(g_actions["REACOLLAB_REDO"].second == "ReaCollab: Redo");
+  const int showWindow = g_actions["REACOLLAB_SHOW_WINDOW"].first;
   EXPECT(g_registered.count("hookcommand2") == 1);
   EXPECT(g_registered.count("timer") == 1);
   EXPECT(g_registered.count("csurf_inst") == 1);
@@ -249,19 +266,25 @@ int main(int argc, char** argv) {
     KbdSectionInfo midiSection{};
     midiSection.uniqueID = 32060;
 
-    EXPECT(!hook(&mainSection, kFakeCommandId + 1, 0, 0, 0, nullptr));  // other action
-    EXPECT(!hook(&midiSection, kFakeCommandId, 0, 0, 0, nullptr));      // other section
+    EXPECT(!hook(&mainSection, kFakeCommandId + 100, 0, 0, 0, nullptr));  // other action
+    EXPECT(!hook(&midiSection, showWindow, 0, 0, 0, nullptr));            // other section
     EXPECT(g_messageBoxes == 0);
 
     // Without ReaImGui the action explains how to install it.
-    EXPECT(hook(&mainSection, kFakeCommandId, 0, 0, 0, nullptr));
+    EXPECT(hook(&mainSection, showWindow, 0, 0, 0, nullptr));
     EXPECT(g_messageBoxes == 1);
     EXPECT(g_lastMessage.find("ReaImGui") != std::string::npos);
+
+    // Outside of a session, ReaCollab: Undo/Redo are REAPER's undo/redo.
+    EXPECT(hook(&mainSection, g_actions["REACOLLAB_UNDO"].first, 0, 0, 0, nullptr));
+    EXPECT(hook(&mainSection, g_actions["REACOLLAB_REDO"].first, 0, 0, 0, nullptr));
+    EXPECT(g_nativeUndos == 1 && g_nativeRedos == 1);
   }
 
   // Unload must unregister everything.
   EXPECT(entry(nullptr, nullptr) == 0);
   EXPECT(g_registered.empty());
+  EXPECT(g_actions.empty());
 
   std::printf("%s\n", g_failures == 0 ? "host test passed" : "host test FAILED");
   return g_failures == 0 ? 0 : 1;

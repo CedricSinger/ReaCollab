@@ -65,7 +65,8 @@ class SessionListener {
   virtual void OnSessionStarted() {}  // welcome received (first connect and every reconnect)
   virtual void OnConnectionLost() {}  // reconnecting; session state is kept
   virtual void OnSessionEnded() {}    // Disconnect() or Connect() to something else
-  // op.ack, op.reject, op.broadcast, sync.ops, sync.snapshot, and error responses.
+  // op.ack, op.reject, op.broadcast, sync.ops, sync.snapshot, history.result, state.result,
+  // and error responses.
   virtual void OnSessionMessage(const proto::Incoming& in) { (void)in; }
   virtual void OnLocksChanged() {}  // lock.result or lock.changed processed
 };
@@ -105,8 +106,10 @@ class SessionClient {
   void SetListener(SessionListener* l) { listener_ = l; }
 
   // For the sync engine.
-  // Requests locks; quiet: no "locked by" notice for denials. Returns the request id.
-  std::string RequestLocks(const std::vector<proto::ObjectRef>& objs, int64_t ttlMs, bool quiet);
+  // Requests locks; quiet: no "locked by" notice for denials; atomic: all or none.
+  // Returns the request id.
+  std::string RequestLocks(const std::vector<proto::ObjectRef>& objs, int64_t ttlMs, bool quiet,
+                           bool atomic = false);
   // A lock that is about to be released (not selected) is kept for another grace period.
   void KeepLock(const proto::ObjectRef& o);
   std::string NextRequestId() { return NextId(); }

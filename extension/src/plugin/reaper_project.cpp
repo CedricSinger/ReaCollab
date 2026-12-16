@@ -242,6 +242,13 @@ void ReaperProject::Apply(const std::vector<Change>& changes) {
   UpdateTimeline();
 }
 
+// REAPER's description of the latest undo point. It may be older than the change being sent
+// (not every change makes an undo point); good enough as a label for the history.
+std::string ReaperProject::UndoLabel() {
+  const char* s = Undo_CanUndo2(nullptr);
+  return s ? s : "";
+}
+
 std::string ReaperProject::DisplayName(const ObjectRef& o) {
   if (o.type == "track") {
     if (MediaTrack* tr = FindTrack(o.id)) {

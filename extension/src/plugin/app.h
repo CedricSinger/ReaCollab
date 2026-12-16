@@ -56,6 +56,13 @@ class App {
 
   void OnTimer();
   void ToggleWindow();
+  void ToggleHistory();
+  // Actions "ReaCollab: Undo/Redo": collab undo in a session, REAPER's undo otherwise.
+  void Undo();
+  void Redo();
+  void RestoreTo(int64_t seq, const std::string& label);
+  void LoadOlderHistory();
+  bool InSession() const;
   void MarkProjectDirty() { projectDirty_ = true; }
 
   // Returns an error message, or "" when the connection attempt started.
@@ -70,6 +77,8 @@ class App {
   std::vector<TrackRow> TrackRows() const;
   std::string StatusJson() const;
   std::string TrackName(const std::string& guid) const;
+  // "Track 2 \"Bass\"", "Tempo map", … (from the cached track list; cheap).
+  std::string ObjectName(const proto::ObjectRef& o) const;
 
   void* (*GetFunc)(const char*) = nullptr;
 

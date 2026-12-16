@@ -38,6 +38,8 @@ The network test (`reacollab_net_test`) is skipped unless a server is running an
 5. While you play or record, other people's changes wait and are applied when you stop (the window shows how many are waiting). Your own changes are sent right away. You can change this under **Hold others' changes**.
 
 6. Recorded and newly imported audio is uploaded automatically after recording stops; the others get it the same way.
+7. **Undo:** in a session, use **ReaCollab: Undo** and **ReaCollab: Redo** instead of REAPER's undo. Bind them to Ctrl+Z / Ctrl+Shift+Z (Cmd on macOS) in the Actions list. They undo only your own changes, for everyone; if someone changed the same track since, the undo is refused with a notice that says who. Outside of a session they are REAPER's normal undo/redo. REAPER's own undo still works, but in a session its result is treated as a new change.
+8. **History:** **ReaCollab: Show history** (or **History** in the session window) lists every change of the session: when, who, what and which tracks. **Restore** puts the whole project back to the state right after an entry; every changed track must be free for that, and the restore can itself be undone.
 
 Server, session, name and media folder are remembered; the password is not.
 
@@ -53,7 +55,7 @@ The extension registers ReaScript functions (Lua, EEL, Python):
 |---|---|
 | `ReaCollab_Connect(server, session, userName, password, create)` | `""` on success, otherwise an error message |
 | `ReaCollab_Disconnect()` | nothing |
-| `ReaCollab_GetStatus()` | `connected` (bool), status JSON (state, session, seq, users, locks, notices, `sync`: phase, status, pending changes, whether changes are held back, defer mode; `media`: folder, transfers, progress) |
+| `ReaCollab_GetStatus()` | `connected` (bool), status JSON (state, session, seq, users, locks, notices, `sync`: phase, status, pending changes, whether changes are held back, defer mode; `media`: folder, transfers, progress; `history`: loaded entries, what Undo/Redo would revert, a running undo/redo/restore) |
 
 ### Server
 
