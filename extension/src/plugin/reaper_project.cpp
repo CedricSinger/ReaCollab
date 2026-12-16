@@ -4,6 +4,8 @@
 #include <set>
 
 #include "core/chunk.h"
+#include "core/fxfiles.h"
+#include "plugin/fx_access.h"
 #include "core/project_state.h"
 #include "reaper_api.h"
 
@@ -146,6 +148,7 @@ std::map<std::string, LocalObject> ReaperProject::ReadAll() {
     const ObjectRef ref = ObjectRef::Track(guids[i]);
     incomplete = false;
     std::string st = chunk::Normalize(ReadChunk(tracks[i]), chunk::Kind::Track, indexToGuid, pathToRef);
+    st = AttachFxFiles(tracks[i], std::move(st), incomplete);
     out[ref.Key()] = {ref, std::move(st), incomplete};
     list.push_back({guids[i], int(GetMediaTrackInfo_Value(tracks[i], "I_FOLDERDEPTH"))});
   }
@@ -158,6 +161,54 @@ std::map<std::string, LocalObject> ReaperProject::ReadAll() {
     put("master", chunk::Normalize(ReadChunk(master), chunk::Kind::Master, indexToGuid));
   put("tempo", state::FormatTempo(ReadTempo()));
   put("markers", state::FormatMarkers(ReadMarkers()));
+  return out;
+}
+
+// Plugin data files (§12.4): the track's registrations go into its state with the current
+// content hash of each file (a file that changed is sent again).
+std::string ReaperProject::AttachFxFiles(MediaTrack* tr, std::string state, bool& incomplete) {
+  auto entries = fxfiles::Parse(fx::Registrations(tr));
+  if (entries.empty()) return state;
+  for (auto& e : entries) {
+    bool pending = false;
+    if (auto r = media_.RefForPath(e.path, pending)) e.hash = r->hash;
+    else if (pending) incomplete = true;
+    // Missing here: the registration keeps the last known content.
+  }
+  return fxfiles::Attach(state, fxfiles::Format(entries));
+}
+
+// After a track state was applied: point each registered file's FX at the local copy and
+// remember the local path. Files still downloading keep the sender's path; the state is
+// applied again once they are here.
+void ReaperProject::LinkFxFiles(MediaTrack* tr, const ObjectRef& obj, const std::string& state) {
+  const auto entries = fxfiles::Parse(fxfiles::Value(state));
+  std::vector<fxfiles::Entry> local;
+  for (const auto& e : entries) {
+    if (!media_.HasLocal(e.hash)) {
+      local.push_back(e);
+      continue;
+    }
+    const std::string to = media_.PluginDataPath({e.hash, e.fileName});
+    const auto f = fx::Find(tr, e.fx);
+    if (!f) {
+      warnings_.emplace_back(obj, "Plugin file " + e.fileName + ": the FX it belongs to is not on the track.");
+      local.push_back(e);
+      continue;
+    }
+    if (const std::string err = fx::ReplacePath(tr, *f, e.path, to); !err.empty()) {
+      warnings_.emplace_back(obj, f->name + " cannot use the shared file " + e.fileName + ": " + err + ".");
+      local.push_back(e);
+      continue;
+    }
+    local.push_back({e.fx, e.hash, e.fileName, to});
+  }
+  fx::SetRegistrations(tr, fxfiles::Format(local));
+}
+
+std::vector<std::pair<ObjectRef, std::string>> ReaperProject::TakeWarnings() {
+  auto out = std::move(warnings_);
+  warnings_.clear();
   return out;
 }
 
@@ -216,6 +267,7 @@ void ReaperProject::Apply(const std::vector<Change>& changes) {
     const std::string raw = chunk::Denormalize(*c.state, chunk::Kind::Track, ReadChunk(tr), guidToIndex,
                                                [&](const media::Ref& r) { return media_.LocalPath(r); });
     SetTrackStateChunk(tr, raw.c_str(), false);
+    LinkFxFiles(tr, c.object, *c.state);
   }
 
   for (const auto& c : changes) {

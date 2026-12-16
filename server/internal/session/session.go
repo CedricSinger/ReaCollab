@@ -27,11 +27,13 @@ type member struct {
 // handling for a session is serialized by mu, which gives every client the
 // same order of acks, broadcasts and lock changes.
 type Session struct {
-	name    string
-	m       *Manager
-	locks   *lock.Table
-	mu      sync.Mutex
-	members map[string]*member // by user id
+	name      string
+	m         *Manager
+	locks     *lock.Table
+	mu        sync.Mutex
+	members   map[string]*member                // by user id
+	manifests map[string]*protocol.UserManifest // by user id; in memory, sent again on every connect
+	requests  map[string]*pluginRequest         // open plugin requests by request id
 }
 
 // Name returns the session name.
@@ -72,6 +74,7 @@ func (s *Session) attach(ctx context.Context, c *Client, u oplog.User, token str
 		Users:         users,
 		Locks:         s.locks.Snapshot(),
 		ServerVersion: s.m.opts.ServerVersion,
+		Manifests:     s.manifestsLocked(),
 	})
 	if !wasOnline {
 		s.broadcastLocked(c, protocol.UserEvent{Envelope: env(protocol.TypeUserJoined, ""), User: s.userLocked(mem)})
@@ -126,6 +129,11 @@ func (s *Session) sweep() {
 	}
 	if len(changes) > 0 {
 		s.broadcastLocked(nil, protocol.LockChanged{Envelope: env(protocol.TypeLockChanged, ""), Changes: changes})
+	}
+	for id, r := range s.requests {
+		if now.After(r.expires) {
+			s.dropRequestLocked(id)
+		}
 	}
 }
 
@@ -193,8 +201,31 @@ func (s *Session) Handle(ctx context.Context, c *Client, e protocol.Envelope, ra
 		if decode(&m) {
 			s.stateAt(ctx, c, &m)
 		}
-	case "plugin.manifest", "plugin.request", "plugin.offer", "plugin.decline":
-		s.sendLocked(c, errMsg(e.ID, protocol.ErrNotImplemented, e.Type+" is not implemented yet"))
+	case protocol.TypePluginManifest:
+		var m protocol.PluginManifest
+		if decode(&m) {
+			s.pluginManifest(c, &m)
+		}
+	case protocol.TypePluginRequest:
+		var m protocol.PluginRequest
+		if decode(&m) {
+			s.pluginRequest(c, &m)
+		}
+	case protocol.TypePluginOffer:
+		var m protocol.PluginOffer
+		if decode(&m) {
+			s.pluginOffer(c, &m)
+		}
+	case protocol.TypePluginDecline:
+		var m protocol.PluginDecline
+		if decode(&m) {
+			s.pluginDecline(c, &m)
+		}
+	case protocol.TypePluginReceived:
+		var m protocol.PluginReceived
+		if decode(&m) {
+			s.pluginReceived(c, &m)
+		}
 	default:
 		s.sendLocked(c, errMsg(e.ID, protocol.ErrBadRequest, fmt.Sprintf("unknown message type %q", e.Type)))
 	}

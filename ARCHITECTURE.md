@@ -276,7 +276,7 @@ Lock state is shown in the ReaImGui panel (list of tracks with owner name/color)
 - **Offline until downloaded:** states are applied without waiting for their media (the items show as offline); when a download finishes, the objects using it are applied again (not during playback, and not while they have unsent local edits).
 - If a hashed file disappears locally, its reference stays in the state (others still have the file).
 - Media folder: setting in the session window, default `<REAPER resource path>/ReaCollab`.
-- Not handled: file paths inside plugin states (e.g. samplers like ReaSamplOmatic5000 store their sample path in the plugin state; planned in §12.4) and the media of subprojects (an `.rpp` source syncs as one file, not the files it uses).
+- Not handled: file paths inside plugin states (e.g. samplers like ReaSamplOmatic5000 store their sample path in the plugin state; since M7 for files registered per FX, §12.4) and the media of subprojects (an `.rpp` source syncs as one file, not the files it uses).
 
 ---
 
@@ -317,6 +317,24 @@ Plugins such as samplers or convolution reverbs keep the path of a data file in 
 - **Safety:** files only ever go into the plugin data folder; nothing outside it is written, nothing is overwritten (content-addressed names); size limit as for media.
 - Verify in REAPER: how the base64 FX state is laid out per format in the track chunk (VST2 header vs. VST3/CLAP), and that `SetTrackStateChunk` with a rewritten state loads the new path for common samplers (ReaSamplOmatic5000 first).
 
+*(M7)* Implementation notes (`core/plugins`, `core/plugin_sync`, `core/fxfiles`, `net/plugin_files`, `net/zip`, `plugin/plugin_host`, `plugin/fx_access`, `ui/plugins_window`):
+- **Manifest (§12.1)** comes from `EnumInstalledFX` instead of parsing the cache `.ini` files: REAPER already knows what it scanned on every platform. Format and instrument flag come from the name prefix (`VST3i: …`). The plugin's files are found on a worker thread by indexing REAPER's plugin paths (`get_config_var_string`: `vstpath64`, `vstpath`, `clap_path`, …), the usual system and user folders and the install folders; versions are read from bundles (`moduleinfo.json` of VST3, `Info.plist` on macOS), otherwise empty. The manifest is built on the first connect and after a rescan, and sent on every connect.
+- **Matching** a used FX to a manifest entry: same format, then the name, the file key (lower-case file name without plugin extensions, so `Foo.vst3` on macOS and `C:\…\Foo.vst3` match) or, for CLAP and JS, the identifier.
+- **Missing plugins (§12.2)** are computed from the track states the engine reads (every scan) plus the manifests; `fx_refs` in ops is not used. Each missing plugin lists who has it, whether they are online and why their copy cannot be used here (platform/arch; JSFX run anywhere). Different versions of the same plugin are listed as warnings (§12.6).
+- **Transfer (§12.3):** the handshake is `plugin.request` → `plugin.offer` → `plugin.received` (or `plugin.decline` from either side), relayed by the server only between the two users of a request. Packages go to a separate server store (`/packages/{hash}`, `<data>/packages`), not to the session's blobs: they are deleted when the requester has installed them, on decline, or after `REACOLLAB_PLUGIN_TTL`. The package is a ZIP (deflate via WDL's zlib, no ZIP64) with `reacollab-package.json`, `plugin/…` and `extra/…`; Unix modes and symlinks (macOS bundles) are kept.
+- **Install:** into the install folder per format (settings in the plugins window; defaults: Windows `%LOCALAPPDATA%\Programs\Common\VST3` / `…\CLAP`, `<resource>\UserPlugins\FX` for VST2; macOS `~/Library/Audio/Plug-Ins/{VST3,CLAP,VST,Components,LV2}`; Linux `~/.vst3`, `~/.clap`, `~/.vst`, `~/.lv2`), JSFX into `<resource>/Effects/<their path>`, extras into `<plugin data folder>/Extras/<plugin>/`. Unpacked first into a temporary folder next to the target, then moved; nothing existing is replaced (an identical JSFX file is skipped), unsafe entry names and links pointing outside are refused. After installing, REAPER's "scan for new plug-ins" action is looked up by name (`kbd_enumerateActions`) and run, JSFX are re-read (`EnumInstalledFX(-1)`), and the manifest is built again; without that action the user gets a notice how to rescan.
+- **Disclaimer** once (stored in ExtState) before the first request, send or install. Size limit 2 GiB by default (packing stops, installing refuses larger packages).
+- **Plugin data files, deviation from the plan above:** the plugin state is synced unchanged, not with references in it. The registrations (`P_EXT:reacollab_fxfiles`) travel as one line `RCFXFILES v1;{fx}|hash|name|path;…` at the end of the normalized track state (the normalizer drops the P_EXT line from `<EXT`, denormalize drops `RCFXFILES`); their hashes go into `media_refs`, so the files use the M5 pipeline. The receiver downloads them to `<plugin data folder>/<sha256>/<name>` (default `<media folder>/plugin-data`), applies the track and then replaces the sender's path by its own **through the FX API**: `vst_chunk` / `clap_chunk` (base64) with `fxfiles::RewritePath` (UTF-8, UTF-16LE, JSON/XML-escaped text, JUCE `VC2!` binary XML), or `FILEx` + `DONE` for ReaSamplOmatic5000. It reads the state back and reports a notice on the track when the path did not stick, then stores its local paths in its own P_EXT. The engine's local base absorbs the per-machine difference (no echo). Until a file is downloaded the sender's path stays; the track is applied again when the file arrives.
+- **"Plugin files…"** is part of the plugins window: the FX of the selected track, their registered files, **Find files** (existing file paths found in the FX state) and **Add a file…**; a registered path that is no longer in the state is marked. FX whose state cannot be changed (JSFX, AU, DX, LV2) say so. A registration is written once the file is hashed; the hash is refreshed on every scan, so a changed file is sent again.
+- Not handled: FX inside containers (only the chain and input FX are addressed for rewriting), JSFX file paths, compressed or encrypted plugin states.
+- Verify in REAPER:
+  - the `ident` format of `EnumInstalledFX` per format (file name, full path, `<id` suffix) and that the found files are the right ones;
+  - that `P_EXT:reacollab_fxfiles` appears in the track chunk's `<EXT` block (and that setting an empty value removes it), and that the FXID survives `SetTrackStateChunk`;
+  - the layout of `vst_chunk` for VST3 and of `clap_chunk`, and that a rewritten path is loaded by the plugin when set through `TrackFX_SetNamedConfigParm`;
+  - ReaSamplOmatic5000 `FILE0`… / `DONE` on all platforms;
+  - the name of the rescan action, the config keys of REAPER's plugin paths, and that the default install folders are scanned by REAPER;
+  - that the plugins window does not slow down REAPER with many FX on the selected track.
+
 ### 12.5 Remote rendering (one-sided freeze)
 For plugins a participant does not have (licensed, other OS) and whose data cannot be rewritten. Replaces the earlier "ask owner to freeze": only the side without the plugin gets audio, the others keep working with the real plugin, and the side without it can still edit the track.
 
@@ -336,7 +354,7 @@ If both have the plugin but versions differ, show a warning on the affected trac
 
 ### Transport
 - WebSocket at `/ws` (JSON text frames, one message per frame).
-- HTTP for blobs: `PUT /blobs/{sha256}`, `GET /blobs/{sha256}`, `HEAD /blobs/{sha256}`. Server verifies the hash on upload.
+- HTTP for blobs: `PUT /blobs/{sha256}`, `GET /blobs/{sha256}`, `HEAD /blobs/{sha256}`. Server verifies the hash on upload. Plugin packages use the same endpoints under `/packages/{sha256}` (separate, short-lived store; M7).
 - Every message has `type`, `id` (for request/response correlation), and `v` (protocol version, start at `1`).
 
 ### Messages (v1)
@@ -358,7 +376,7 @@ If both have the plugin but versions differ, show a warning on the affected trac
 | S→all | `user.joined` / `user.left` | connection state of a user |
 | S→C | `error` | generic error with code |
 | C→S | `plugin.manifest` | own manifest |
-| C→S→C | `plugin.request` / `plugin.offer` / `plugin.decline` | transfer handshake |
+| C→S→C | `plugin.request` / `plugin.offer` / `plugin.decline` / `plugin.received` | transfer handshake (M7: `plugin.received` lets the server delete the package) |
 | S→C | `render.status` | a render is pending, done or stale (§12.5); renders themselves are objects of type `render` |
 
 Validation on the server for `op.submit`: author holds the lock for every object, and `before_hash` equals the server's current hash. Otherwise reject; the client resyncs that object from the server.
@@ -403,7 +421,7 @@ reacollab/
 └─ .github/workflows/{extension.yml,server.yml,release.yml}
 ```
 
-*(M2/M3)* Actual layout of `extension/src/`: REAPER-independent logic that is unit-tested lives in `core/` (protocol types, `SessionClient`, `SyncEngine`, chunk normalizer, state formats, SHA-256); `net/` holds the IXWebSocket transport and the HTTP blob client; `plugin/` is the REAPER glue (`App`, control surface, `ReaperProject` implementing the engine's `Project` interface, script API); `ui/` the ReaImGui window.
+*(M2/M3)* Actual layout of `extension/src/`: REAPER-independent logic that is unit-tested lives in `core/` (protocol types, `SessionClient`, `SyncEngine`, chunk normalizer, state formats, SHA-256); `net/` holds the IXWebSocket transport and the HTTP blob client; `plugin/` is the REAPER glue (`App`, control surface, `ReaperProject` implementing the engine's `Project` interface, script API); `ui/` the ReaImGui window. *(M7)* Plugins follow the same split: matching, transfer state machine and data-file registrations in `core/` (`plugins`, `plugin_sync`, `fxfiles`), ZIP, packing, installing and a worker thread in `net/` (`zip`, `plugin_files`), the REAPER side in `plugin/` (`plugin_host`, `fx_access`) and the window in `ui/plugins_window.cpp`. ZIP uses WDL's zlib (no miniz); the server keeps packages in `blob.Store` under `<data>/packages` (no `internal/plugin` package).
 
 ### Threading model (extension)
 - **Net thread:** owns WebSocket/HTTP; never calls REAPER API.

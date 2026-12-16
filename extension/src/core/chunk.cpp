@@ -140,7 +140,7 @@ std::string Normalize(std::string_view raw, Kind kind, const IndexToGuid& indexT
     std::string replaced;
     bool drop = false;
     if (w.stack.size() == 1 && top == "TRACK") {
-      if (IsTrackLocal(tok, kind)) drop = true;
+      if (IsTrackLocal(tok, kind) || tok == "RCFXFILES") drop = true;
       else if (tok == "AUXRECV") {
         auto m = MapAuxRecv(line, [&](std::string_view idx) -> std::optional<std::string> {
           char* end = nullptr;
@@ -153,6 +153,8 @@ std::string Normalize(std::string_view raw, Kind kind, const IndexToGuid& indexT
       }
     } else if (IsFxChain(top)) {
       drop = IsFxChainUi(tok);
+    } else if (top == "EXT") {
+      drop = tok == "reacollab_fxfiles";  // P_EXT; synced as RCFXFILES (core/fxfiles.h)
     } else if (top == "ITEM") {
       drop = tok == "SEL";
     } else if (IsEnvelope(top)) {
@@ -193,6 +195,10 @@ std::string Denormalize(std::string_view state, Kind kind, std::string_view loca
   ForEachLine(state, [&](std::string_view line) {
     if (line.empty()) return;
     std::string replaced;
+    if (w.stack.size() == 1 && w.Top() == "TRACK" && FirstToken(line) == "RCFXFILES") {
+      w.Feed(line);  // ReaCollab's own line (plugin files): applied through the API
+      return;
+    }
     if (w.stack.size() == 1 && w.Top() == "TRACK" && FirstToken(line) == "AUXRECV") {
       auto m = MapAuxRecv(line, [&](std::string_view guid) -> std::optional<std::string> {
         auto idx = guidToIndex ? guidToIndex(std::string(guid)) : std::nullopt;

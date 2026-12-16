@@ -77,6 +77,39 @@ Op OpFrom(const json& j) {
   return op;
 }
 
+PluginEntry PluginEntryFrom(const json& j) {
+  PluginEntry e;
+  e.format = Str(j, "format");
+  e.name = Str(j, "name");
+  e.ident = Str(j, "ident");
+  e.file = Str(j, "file");
+  e.version = Str(j, "version");
+  if (auto it = j.find("instrument"); it != j.end() && it->is_boolean()) e.instrument = it->get<bool>();
+  return e;
+}
+
+json PluginEntryJson(const PluginEntry& e) {
+  json j{{"format", e.format}, {"name", e.name}};
+  if (!e.ident.empty()) j["ident"] = e.ident;
+  if (!e.file.empty()) j["file"] = e.file;
+  if (!e.version.empty()) j["version"] = e.version;
+  if (e.instrument) j["instrument"] = true;
+  return j;
+}
+
+UserManifest ManifestFrom(const json& j) {
+  UserManifest m;
+  m.userId = Str(j, "user_id");
+  m.platform = Str(j, "platform");
+  m.arch = Str(j, "arch");
+  m.plugins = ListFrom<PluginEntry>(j, "plugins", PluginEntryFrom);
+  return m;
+}
+
+// Plugin names and paths come from REAPER and the file system: replace what is not valid
+// UTF-8 instead of throwing.
+std::string Dump(const json& j) { return j.dump(-1, ' ', false, json::error_handler_t::replace); }
+
 json RefsJson(const std::vector<ObjectRef>& objs) {
   json arr = json::array();
   for (const auto& o : objs) arr.push_back(RefJson(o));
@@ -174,6 +207,48 @@ std::string MakeStateRequest(const std::string& id, int64_t seq) {
   return j.dump();
 }
 
+std::string MakePluginManifest(const std::string& id, const UserManifest& m) {
+  json j = Envelope("plugin.manifest", id);
+  j["platform"] = m.platform;
+  j["arch"] = m.arch;
+  json arr = json::array();
+  for (const auto& e : m.plugins) arr.push_back(PluginEntryJson(e));
+  j["plugins"] = std::move(arr);
+  return Dump(j);
+}
+
+std::string MakePluginRequest(const std::string& id, const std::string& requestId, const std::string& to,
+                              const PluginEntry& plugin) {
+  json j = Envelope("plugin.request", id);
+  j["request_id"] = requestId;
+  j["to"] = to;
+  j["plugin"] = PluginEntryJson(plugin);
+  return Dump(j);
+}
+
+std::string MakePluginOffer(const std::string& id, const std::string& requestId, const PluginPackage& p) {
+  json j = Envelope("plugin.offer", id);
+  j["request_id"] = requestId;
+  json pkg{{"hash", p.hash},   {"size", p.size},         {"format", p.format},
+           {"name", p.name},   {"platform", p.platform}, {"arch", p.arch}};
+  if (!p.version.empty()) pkg["version"] = p.version;
+  j["package"] = std::move(pkg);
+  return Dump(j);
+}
+
+std::string MakePluginDecline(const std::string& id, const std::string& requestId, const std::string& reason) {
+  json j = Envelope("plugin.decline", id);
+  j["request_id"] = requestId;
+  if (!reason.empty()) j["reason"] = reason;
+  return Dump(j);
+}
+
+std::string MakePluginReceived(const std::string& id, const std::string& requestId) {
+  json j = Envelope("plugin.received", id);
+  j["request_id"] = requestId;
+  return Dump(j);
+}
+
 Welcome ParseWelcome(const json& j) {
   Welcome w;
   w.session = Str(j, "session");
@@ -183,6 +258,7 @@ Welcome ParseWelcome(const json& j) {
   w.users = ListFrom<User>(j, "users", UserFrom);
   w.locks = ListFrom<LockInfo>(j, "locks", LockFrom);
   w.serverVersion = Str(j, "server_version");
+  w.manifests = ListFrom<UserManifest>(j, "manifests", ManifestFrom);
   return w;
 }
 
@@ -255,6 +331,27 @@ HistoryPage ParseHistoryResult(const json& j) {
 }
 
 Snapshot ParseStateResult(const json& j) { return ParseSnapshot(j); }
+
+UserManifest ParsePluginManifest(const json& j) { return ManifestFrom(j); }
+
+PluginMessage ParsePluginMessage(const json& j) {
+  PluginMessage m;
+  m.requestId = Str(j, "request_id");
+  m.from = Str(j, "from");
+  m.reason = Str(j, "reason");
+  if (auto it = j.find("plugin"); it != j.end() && it->is_object()) m.plugin = PluginEntryFrom(*it);
+  if (auto it = j.find("package"); it != j.end() && it->is_object()) {
+    const json& p = *it;
+    m.package.hash = Str(p, "hash");
+    if (auto s = p.find("size"); s != p.end() && s->is_number_unsigned()) m.package.size = s->get<uint64_t>();
+    m.package.format = Str(p, "format");
+    m.package.name = Str(p, "name");
+    m.package.version = Str(p, "version");
+    m.package.platform = Str(p, "platform");
+    m.package.arch = Str(p, "arch");
+  }
+  return m;
+}
 
 std::string TruncateLabel(std::string label) {
   if (label.size() <= kMaxLabel) return label;

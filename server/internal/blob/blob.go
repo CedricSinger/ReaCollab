@@ -285,6 +285,47 @@ func (s *Store) CleanPartials(maxAge time.Duration) (removed int) {
 	return removed
 }
 
+// Delete removes a blob and any unfinished upload of it. Deleting a missing blob is not an error.
+func (s *Store) Delete(session, hash string) error {
+	p, err := s.path(session, hash)
+	if err != nil {
+		return err
+	}
+	pp, _ := s.partialPath(session, hash)
+	unlock := s.lockPartial(pp)
+	defer unlock()
+	os.Remove(pp)
+	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// RemoveOlderThan deletes every blob stored longer than maxAge ago (plugin
+// packages). It also works after a restart, as it goes by the files' times.
+func (s *Store) RemoveOlderThan(maxAge time.Duration) (removed int) {
+	cutoff := time.Now().Add(-maxAge)
+	sessions, _ := os.ReadDir(s.root)
+	for _, sd := range sessions {
+		if !sd.IsDir() || !protocol.ValidSessionName(sd.Name()) {
+			continue // .tmp, .partial
+		}
+		prefixes, _ := os.ReadDir(filepath.Join(s.root, sd.Name()))
+		for _, pd := range prefixes {
+			dir := filepath.Join(s.root, sd.Name(), pd.Name())
+			files, _ := os.ReadDir(dir)
+			for _, f := range files {
+				if info, err := f.Info(); err == nil && info.Mode().IsRegular() && info.ModTime().Before(cutoff) {
+					if os.Remove(filepath.Join(dir, f.Name())) == nil {
+						removed++
+					}
+				}
+			}
+		}
+	}
+	return removed + s.CleanPartials(maxAge)
+}
+
 func hashFile(p string) (string, error) {
 	f, err := os.Open(p)
 	if err != nil {

@@ -32,8 +32,9 @@ import (
 const waitFor = 3 * time.Second
 
 type testEnv struct {
-	t   *testing.T
-	srv *httptest.Server
+	t        *testing.T
+	srv      *httptest.Server
+	packages *blob.Store
 }
 
 func newEnv(t *testing.T, opts session.Options) *testEnv {
@@ -47,6 +48,13 @@ func newEnv(t *testing.T, opts session.Options) *testEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
+	packages, err := blob.New(t.TempDir(), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opts.Packages == nil {
+		opts.Packages = packages
+	}
 	tokens := auth.NewTokens(time.Hour, nil)
 	if opts.AuthFailureDelay == 0 {
 		opts.AuthFailureDelay = time.Millisecond
@@ -59,9 +67,10 @@ func newEnv(t *testing.T, opts session.Options) *testEnv {
 	go mgr.Run(ctx)
 
 	srv := httptest.NewServer(httpapi.NewHandler(httpapi.Options{
-		Logger: logger,
-		WS:     &ws.Handler{Manager: mgr, Logger: logger},
-		Blobs:  &blob.Handler{Store: blobs, Auth: tokens, Logger: logger},
+		Logger:   logger,
+		WS:       &ws.Handler{Manager: mgr, Logger: logger},
+		Blobs:    &blob.Handler{Store: blobs, Auth: tokens, Logger: logger},
+		Packages: &blob.Handler{Store: opts.Packages, Auth: tokens, Logger: logger, Prefix: "/packages"},
 	}))
 	t.Cleanup(func() {
 		mgr.CloseAll("test done")
@@ -69,7 +78,7 @@ func newEnv(t *testing.T, opts session.Options) *testEnv {
 		cancel()
 		store.Close()
 	})
-	return &testEnv{t: t, srv: srv}
+	return &testEnv{t: t, srv: srv, packages: opts.Packages}
 }
 
 // ---------------------------------------------------------------------------
@@ -701,9 +710,9 @@ func TestBadMessages(t *testing.T) {
 	}
 	alice.send(protocol.TypeLockRequest, protocol.LockRequest{Objects: []protocol.ObjectRef{{Type: "track", ID: "not-a-guid"}}})
 	alice.expect(protocol.TypeError, &er)
-	alice.send("plugin.request", protocol.Envelope{})
+	alice.send(protocol.TypePluginRequest, protocol.Envelope{})
 	alice.expect(protocol.TypeError, &er)
-	if er.Code != protocol.ErrNotImplemented {
+	if er.Code != protocol.ErrBadRequest {
 		t.Fatalf("code = %s", er.Code)
 	}
 	alice.send(protocol.TypeOpSubmit, protocol.OpSubmit{TxID: "x", Ops: []protocol.Op{{OpID: "1", Kind: "delete", ObjectType: "tempo", ObjectID: "tempo", BeforeHash: ptr(sha("a"))}}})
@@ -715,4 +724,150 @@ func TestBadMessages(t *testing.T) {
 	// Connection still usable.
 	alice.send(protocol.TypePing, protocol.Envelope{})
 	alice.expect(protocol.TypePong, nil)
+}
+
+// putPackage uploads data to /packages/{hash} with c's token.
+func (e *testEnv) putPackage(c *client, data string) string {
+	e.t.Helper()
+	hash := sha(data)
+	req, _ := http.NewRequest(http.MethodPut, e.srv.URL+"/packages/"+hash, strings.NewReader(data))
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		e.t.Fatalf("package upload: %d", resp.StatusCode)
+	}
+	return hash
+}
+
+func TestPluginTransfer(t *testing.T) {
+	e := newEnv(t, session.Options{})
+	alice, _ := e.join("demo", "Alice", "pw", true)
+	bob, w := e.join("demo", "Bob", "pw", false)
+	if len(w.Manifests) != 0 {
+		t.Fatalf("manifests = %+v", w.Manifests)
+	}
+	var er protocol.Error
+
+	// Manifests: broadcast to the others, and part of the welcome.
+	alice.send(protocol.TypePluginManifest, protocol.PluginManifest{UserManifest: protocol.UserManifest{
+		UserID: "spoofed", Platform: "macos", Arch: "arm64",
+		Plugins: []protocol.PluginEntry{{Format: "VST3", Name: "Pro-Q 3 (FabFilter)", File: "Pro-Q 3.vst3", Version: "3.2"}},
+	}})
+	var pm protocol.PluginManifest
+	bob.expect(protocol.TypePluginManifest, &pm)
+	if pm.UserID != alice.userID || len(pm.Plugins) != 1 || pm.Platform != "macos" {
+		t.Fatalf("manifest = %+v", pm)
+	}
+	alice.send(protocol.TypePluginManifest, protocol.PluginManifest{UserManifest: protocol.UserManifest{Platform: "macos"}})
+	alice.expect(protocol.TypeError, &er) // arch missing
+	carol, w := e.join("demo", "Carol", "pw", false)
+	if len(w.Manifests) != 1 || w.Manifests[0].UserID != alice.userID || w.Manifests[0].Plugins[0].Version != "3.2" {
+		t.Fatalf("welcome manifests = %+v", w.Manifests)
+	}
+
+	plugin := protocol.PluginEntry{Format: "VST3", Name: "Pro-Q 3 (FabFilter)"}
+	// Bad requests.
+	bob.send(protocol.TypePluginRequest, protocol.PluginRequest{RequestID: "r0", To: bob.userID, Plugin: plugin})
+	bob.expect(protocol.TypeError, &er)
+	bob.send(protocol.TypePluginRequest, protocol.PluginRequest{RequestID: "r0", To: "nobody", Plugin: plugin})
+	bob.expect(protocol.TypeError, &er)
+	if er.Code != protocol.ErrNotFound {
+		t.Fatalf("code = %s", er.Code)
+	}
+
+	// Request -> offer -> received.
+	bob.send(protocol.TypePluginRequest, protocol.PluginRequest{RequestID: "r1", To: alice.userID, Plugin: plugin})
+	var pr protocol.PluginRequest
+	alice.expect(protocol.TypePluginRequest, &pr)
+	if pr.From != bob.userID || pr.RequestID != "r1" || pr.Plugin.Name != plugin.Name {
+		t.Fatalf("request = %+v", pr)
+	}
+	bob.send(protocol.TypePluginRequest, protocol.PluginRequest{RequestID: "r1", To: alice.userID, Plugin: plugin})
+	bob.expect(protocol.TypeError, &er) // id in use
+	pkg := protocol.PluginPackage{Hash: sha("zip"), Size: 3, Format: "VST3", Name: plugin.Name, Platform: "macos", Arch: "arm64"}
+	alice.send(protocol.TypePluginOffer, protocol.PluginOffer{RequestID: "r1", Package: pkg})
+	alice.expect(protocol.TypeError, &er) // not uploaded yet
+	e.putPackage(alice, "zip")
+	carol.send(protocol.TypePluginOffer, protocol.PluginOffer{RequestID: "r1", Package: pkg})
+	carol.expect(protocol.TypeError, &er) // not asked
+	if er.Code != protocol.ErrNotFound {
+		t.Fatalf("code = %s", er.Code)
+	}
+	alice.send(protocol.TypePluginOffer, protocol.PluginOffer{RequestID: "r1", Package: pkg})
+	var po protocol.PluginOffer
+	bob.expect(protocol.TypePluginOffer, &po)
+	if po.From != alice.userID || po.Package.Hash != pkg.Hash {
+		t.Fatalf("offer = %+v", po)
+	}
+	carol.expectNone(protocol.TypePluginOffer, 50*time.Millisecond)
+
+	req, _ := http.NewRequest(http.MethodGet, e.srv.URL+"/packages/"+pkg.Hash, nil)
+	req.Header.Set("Authorization", "Bearer "+bob.token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(body) != "zip" {
+		t.Fatalf("download = %q", body)
+	}
+	alice.send(protocol.TypePluginReceived, protocol.PluginReceived{RequestID: "r1"})
+	alice.expect(protocol.TypeError, &er) // only the requester confirms
+	bob.send(protocol.TypePluginReceived, protocol.PluginReceived{RequestID: "r1"})
+	var rc protocol.PluginReceived
+	alice.expect(protocol.TypePluginReceived, &rc)
+	if rc.From != bob.userID || e.packages.Has("demo", pkg.Hash) {
+		t.Fatalf("received = %+v, package kept = %v", rc, e.packages.Has("demo", pkg.Hash))
+	}
+
+	// Declines go to the other side; a discarded offer deletes its package.
+	bob.send(protocol.TypePluginRequest, protocol.PluginRequest{RequestID: "r2", To: alice.userID, Plugin: plugin})
+	alice.expect(protocol.TypePluginRequest, nil)
+	alice.send(protocol.TypePluginDecline, protocol.PluginDecline{RequestID: "r2", Reason: "license"})
+	var pd protocol.PluginDecline
+	bob.expect(protocol.TypePluginDecline, &pd)
+	if pd.From != alice.userID || pd.Reason != "license" {
+		t.Fatalf("decline = %+v", pd)
+	}
+	bob.send(protocol.TypePluginRequest, protocol.PluginRequest{RequestID: "r3", To: alice.userID, Plugin: plugin})
+	alice.expect(protocol.TypePluginRequest, nil)
+	e.putPackage(alice, "zip")
+	alice.send(protocol.TypePluginOffer, protocol.PluginOffer{RequestID: "r3", Package: pkg})
+	bob.expect(protocol.TypePluginOffer, nil)
+	bob.send(protocol.TypePluginDecline, protocol.PluginDecline{RequestID: "r3"})
+	alice.expect(protocol.TypePluginDecline, &pd)
+	if pd.From != bob.userID || e.packages.Has("demo", pkg.Hash) {
+		t.Fatalf("discard = %+v", pd)
+	}
+	bob.send(protocol.TypePluginDecline, protocol.PluginDecline{RequestID: "r3"})
+	bob.expect(protocol.TypeError, &er)
+}
+
+func TestPluginRequestsExpire(t *testing.T) {
+	e := newEnv(t, session.Options{PluginTTL: 100 * time.Millisecond})
+	alice, _ := e.join("demo", "Alice", "pw", true)
+	bob, _ := e.join("demo", "Bob", "pw", false)
+	bob.send(protocol.TypePluginRequest, protocol.PluginRequest{RequestID: "r1", To: alice.userID, Plugin: protocol.PluginEntry{Format: "JS", Name: "x"}})
+	alice.expect(protocol.TypePluginRequest, nil)
+	hash := e.putPackage(alice, "jsfx")
+	alice.send(protocol.TypePluginOffer, protocol.PluginOffer{RequestID: "r1", Package: protocol.PluginPackage{Hash: hash, Size: 4, Format: "JS", Name: "x", Platform: "any", Arch: "any"}})
+	bob.expect(protocol.TypePluginOffer, nil)
+	deadline := time.Now().Add(waitFor)
+	for e.packages.Has("demo", hash) && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if e.packages.Has("demo", hash) {
+		t.Fatal("package of an expired request kept")
+	}
+	var er protocol.Error
+	bob.send(protocol.TypePluginReceived, protocol.PluginReceived{RequestID: "r1"})
+	bob.expect(protocol.TypeError, &er)
+	if er.Code != protocol.ErrNotFound {
+		t.Fatalf("code = %s", er.Code)
+	}
 }

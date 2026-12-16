@@ -127,6 +127,26 @@ int FakeUndo_DoUndo2(ReaProject*) { return ++g_nativeUndos, 1; }
 int FakeUndo_DoRedo2(ReaProject*) { return ++g_nativeRedos, 1; }
 void FakeUpdateArrange() {}
 void FakeUpdateTimeline() {}
+// Plugins (M7).
+int g_enumInstalled = 0;
+bool FakeEnumInstalledFX(int index, const char** name, const char** ident) {
+  ++g_enumInstalled;
+  if (index != 0) return false;
+  *name = "JS: Utility/volume";
+  *ident = "Utility/volume";
+  return true;
+}
+bool FakeGetUserFileNameForRead(char*, const char*, const char*) { return false; }
+void FakeMain_OnCommand(int, int) {}
+KbdSectionInfo* FakeSectionFromUniqueID(int) { return nullptr; }
+int FakeTrackFX_GetCount(MediaTrack*) { return 0; }
+GUID* FakeTrackFX_GetFXGUID(MediaTrack*, int) { return nullptr; }
+bool FakeTrackFX_GetFXName(MediaTrack*, int, char* buf, int sz) { if (sz > 0) buf[0] = 0; return false; }
+bool FakeTrackFX_GetNamedConfigParm(MediaTrack*, int, const char*, char* buf, int sz) { if (sz > 0) buf[0] = 0; return false; }
+int FakeTrackFX_GetRecCount(MediaTrack*) { return 0; }
+bool FakeTrackFX_SetNamedConfigParm(MediaTrack*, int, const char*, const char*) { return false; }
+bool FakeGetConfigVarString(const char*, char* buf, int sz) { if (sz > 0) buf[0] = 0; return false; }
+int FakeKbdEnumerateActions(KbdSectionInfo*, int, const char**) { return 0; }
 
 void* FakeGetFunc(const char* name) {
   static const std::map<std::string, void*> funcs = {
@@ -178,6 +198,18 @@ void* FakeGetFunc(const char* name) {
       {"Undo_DoRedo2", reinterpret_cast<void*>(&FakeUndo_DoRedo2)},
       {"UpdateArrange", reinterpret_cast<void*>(&FakeUpdateArrange)},
       {"UpdateTimeline", reinterpret_cast<void*>(&FakeUpdateTimeline)},
+      {"EnumInstalledFX", reinterpret_cast<void*>(&FakeEnumInstalledFX)},
+      {"GetUserFileNameForRead", reinterpret_cast<void*>(&FakeGetUserFileNameForRead)},
+      {"Main_OnCommand", reinterpret_cast<void*>(&FakeMain_OnCommand)},
+      {"SectionFromUniqueID", reinterpret_cast<void*>(&FakeSectionFromUniqueID)},
+      {"TrackFX_GetCount", reinterpret_cast<void*>(&FakeTrackFX_GetCount)},
+      {"TrackFX_GetFXGUID", reinterpret_cast<void*>(&FakeTrackFX_GetFXGUID)},
+      {"TrackFX_GetFXName", reinterpret_cast<void*>(&FakeTrackFX_GetFXName)},
+      {"TrackFX_GetNamedConfigParm", reinterpret_cast<void*>(&FakeTrackFX_GetNamedConfigParm)},
+      {"TrackFX_GetRecCount", reinterpret_cast<void*>(&FakeTrackFX_GetRecCount)},
+      {"TrackFX_SetNamedConfigParm", reinterpret_cast<void*>(&FakeTrackFX_SetNamedConfigParm)},
+      {"get_config_var_string", reinterpret_cast<void*>(&FakeGetConfigVarString)},
+      {"kbd_enumerateActions", reinterpret_cast<void*>(&FakeKbdEnumerateActions)},
   };
   auto it = funcs.find(name);
   return it == funcs.end() ? nullptr : it->second;  // e.g. no ReaImGui installed
@@ -228,7 +260,8 @@ int main(int argc, char** argv) {
   rec.GetFunc = &FakeGetFunc;
   EXPECT(entry(nullptr, &rec) == 1);
 
-  EXPECT(g_actions.size() == 4);
+  EXPECT(g_actions.size() == 5);
+  EXPECT(g_actions["REACOLLAB_SHOW_PLUGINS"].second == "ReaCollab: Show plugins");
   EXPECT(g_actions["REACOLLAB_SHOW_WINDOW"].second == "ReaCollab: Show window");
   EXPECT(g_actions["REACOLLAB_SHOW_HISTORY"].second == "ReaCollab: Show history");
   EXPECT(g_actions["REACOLLAB_UNDO"].second == "ReaCollab: Undo");

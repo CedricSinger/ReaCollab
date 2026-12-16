@@ -55,6 +55,7 @@ SessionWindow::SessionWindow(plugin::App& app) : app_(app) {
   Copy(userName_, s.userName);
   Copy(mediaFolder_, s.mediaFolder);
   create_ = s.create;
+  LoadPluginSettings();
 }
 
 bool SessionWindow::EnsureImGui() {
@@ -88,8 +89,16 @@ void SessionWindow::ToggleHistory() {
   if (EnsureImGui()) historyOpen_ = true;
 }
 
+void SessionWindow::TogglePlugins() {
+  if (pluginsOpen_) {
+    pluginsOpen_ = false;
+    return;
+  }
+  if (EnsureImGui()) pluginsOpen_ = true;
+}
+
 void SessionWindow::Frame() {
-  if (!open_ && !historyOpen_) return;
+  if (!open_ && !historyOpen_ && !pluginsOpen_) return;
   try {
     // The context is garbage-collected by ReaImGui when not used for a frame.
     if (!ctx_ || !ImGui::ValidatePtr(ctx_, "ImGui_Context*")) ctx_ = ImGui::CreateContext("ReaCollab");
@@ -111,12 +120,24 @@ void SessionWindow::Frame() {
       }
       if (!keepOpen) historyOpen_ = false;
     }
+    if (pluginsOpen_) {
+      ImGui::SetNextWindowSize(ctx_, 560, 620, ImGui::Cond_FirstUseEver);
+      bool keepOpen = true;
+      if (ImGui::Begin(ctx_, "ReaCollab Plugins", &keepOpen)) {
+        DrawPlugins();
+        ImGui::End(ctx_);
+      }
+      if (!keepOpen) pluginsOpen_ = false;
+    }
   } catch (const ImGui_Error& e) {
-    open_ = historyOpen_ = false;
+    open_ = historyOpen_ = pluginsOpen_ = false;
     ctx_ = nullptr;
     ShowConsoleMsg((std::string("ReaCollab: UI error: ") + e.what() + "\n").c_str());
   }
   ConfirmRestore();  // a modal dialog, outside of the ImGui frame
+  auto later = std::move(later_);
+  later_.clear();
+  for (auto& f : later) f();
 }
 
 void SessionWindow::Draw() {
@@ -169,6 +190,8 @@ void SessionWindow::DrawSession() {
   }
   ImGui::SameLine(ctx_);
   if (ImGui::Button(ctx_, "History")) ToggleHistory();
+  ImGui::SameLine(ctx_);
+  if (ImGui::Button(ctx_, "Plugins")) TogglePlugins();
   const std::string sync = app_.Sync().StatusText();
   if (!sync.empty()) {
     ImGui::SameLine(ctx_);

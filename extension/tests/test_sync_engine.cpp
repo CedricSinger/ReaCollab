@@ -1,6 +1,7 @@
 #include <cmath>
 #include <cstdio>
 
+#include "core/fxfiles.h"
 #include "core/sha256.h"
 #include "core/sync_engine.h"
 #include "fake_project.h"
@@ -666,9 +667,11 @@ namespace {
 struct FakeMedia : reacollab::MediaTransfer {
   std::vector<std::string> uploads;
   std::vector<reacollab::media::Ref> downloads;
+  std::vector<reacollab::media::Ref> pluginDownloads;
   std::set<std::string> local;
   void Upload(const std::string& hash) override { uploads.push_back(hash); }
   void Download(const reacollab::media::Ref& ref) override { downloads.push_back(ref); }
+  void DownloadPluginFile(const reacollab::media::Ref& ref) override { pluginDownloads.push_back(ref); }
   bool HasLocal(const std::string& hash) override { return local.count(hash) > 0; }
 };
 
@@ -783,6 +786,45 @@ TEST_CASE("media: incoming media is downloaded; the track is applied again when 
   f.Broadcast(8, "track", kB, "edit", st, st + "VOL 1\n");
   f.Tick();
   CHECK(media.downloads.size() == 1);
+}
+
+TEST_CASE("plugin files: registered files are uploaded with the state and downloaded by receivers") {
+  Fixture f;
+  FakeMedia media;
+  f.engine.SetMedia(&media);
+  f.PublishedHost();
+  const std::string fx = "{11111111-1111-1111-1111-111111111111}";
+  const std::string reg = reacollab::fxfiles::Format({{fx, kM1, "kick.wav", "/Users/a/kick.wav"}});
+  const std::string st = reacollab::fxfiles::Attach("<TRACK\nNAME A\n>\n", reg);
+  f.project.Edit(kA, st);
+  f.Tick();
+  f.Tick();
+  CHECK(media.uploads == std::vector<std::string>{kM1});
+  f.engine.OnMediaUploaded(kM1, true);
+  auto sub = f.AckSubmit(7);
+  CHECK(sub["ops"].size() == 1 && sub["ops"][0]["media_refs"] == json::array({kM1}));
+
+  LockChanged(f, kB, "other");
+  const std::string theirs =
+      reacollab::fxfiles::Attach("<TRACK\nNAME B\n>\n", reacollab::fxfiles::Format({{fx, kM2, "pad.wav", "C:\\s\\pad.wav"}}));
+  f.Broadcast(8, "track", kB, "edit", "TRACK B v1\n", theirs);
+  f.Tick();
+  CHECK(media.downloads.empty());
+  CHECK(media.pluginDownloads.size() == 1 && media.pluginDownloads[0] == (reacollab::media::Ref{kM2, "pad.wav"}));
+}
+
+TEST_CASE("apply: problems the project reports become notices on the object") {
+  Fixture f;
+  f.PublishedHost();
+  LockChanged(f, kB, "other");
+  f.project.warnings.push_back({reacollab::proto::ObjectRef::Track(kB), "plugin did not take the new path"});
+  f.Broadcast(7, "track", kB, "edit", "TRACK B v1\n", "TRACK B v2\n");
+  f.Tick();
+  CHECK(Told(f, "plugin did not take the new path"));
+  bool onObject = false;
+  for (const auto& n : f.client.Notices())
+    if (n.text == "plugin did not take the new path") onObject = n.object == reacollab::proto::ObjectRef::Track(kB);
+  CHECK(onObject);
 }
 
 // ---------------------------------------------------------------------------

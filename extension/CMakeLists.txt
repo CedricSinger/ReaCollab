@@ -9,6 +9,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+set(CMAKE_C_VISIBILITY_PRESET hidden)  # e.g. zlib: keep it out of the extension's exports
 set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
@@ -66,6 +67,20 @@ set(IXWEBSOCKET_INSTALL OFF CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 add_subdirectory(${VENDOR_DIR}/IXWebSocket ${CMAKE_CURRENT_BINARY_DIR}/ixwebsocket EXCLUDE_FROM_ALL)
 
+# zlib from WDL (deflate/inflate for plugin packages).
+set(WDL_ZLIB_DIR ${WDL_DIR}/zlib)
+add_library(wdl_zlib STATIC
+  ${WDL_ZLIB_DIR}/adler32.c ${WDL_ZLIB_DIR}/crc32.c ${WDL_ZLIB_DIR}/deflate.c
+  ${WDL_ZLIB_DIR}/inffast.c ${WDL_ZLIB_DIR}/inflate.c ${WDL_ZLIB_DIR}/inftrees.c
+  ${WDL_ZLIB_DIR}/trees.c ${WDL_ZLIB_DIR}/zutil.c)
+target_include_directories(wdl_zlib SYSTEM PUBLIC ${WDL_ZLIB_DIR})
+if(MSVC)
+  target_compile_definitions(wdl_zlib PRIVATE _CRT_SECURE_NO_WARNINGS)
+  target_compile_options(wdl_zlib PRIVATE /W0)
+else()
+  target_compile_options(wdl_zlib PRIVATE -w)
+endif()
+
 add_library(nlohmann_json INTERFACE)
 target_include_directories(nlohmann_json SYSTEM INTERFACE ${VENDOR_DIR}/json/single_include)
 
@@ -83,6 +98,10 @@ add_library(reacollab_core STATIC
   src/core/project_state.cpp
   src/core/history.cpp
   src/core/sync_engine.cpp
+  src/core/base64.cpp
+  src/core/plugins.cpp
+  src/core/fxfiles.cpp
+  src/core/plugin_sync.cpp
 )
 target_include_directories(reacollab_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -97,8 +116,10 @@ add_library(reacollab_net STATIC
   src/net/ws_transport.cpp
   src/net/blob_client.cpp
   src/net/media_library.cpp
+  src/net/zip.cpp
+  src/net/plugin_files.cpp
 )
-target_link_libraries(reacollab_net PUBLIC reacollab_core PRIVATE ixwebsocket)
+target_link_libraries(reacollab_net PUBLIC reacollab_core PRIVATE ixwebsocket wdl_zlib)
 if(WIN32)
   # IXWebSocket pulls in windows.h; its min/max macros would break std::min/std::max.
   target_compile_definitions(reacollab_net PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -112,10 +133,13 @@ add_library(reaper_reacollab SHARED
   src/reaper_api.cpp
   src/plugin/app.cpp
   src/plugin/control_surface.cpp
+  src/plugin/fx_access.cpp
+  src/plugin/plugin_host.cpp
   src/plugin/project.cpp
   src/plugin/reaper_project.cpp
   src/plugin/script_api.cpp
   src/ui/imgui_api.cpp
+  src/ui/plugins_window.cpp
   src/ui/session_window.cpp
 )
 target_link_libraries(reaper_reacollab PRIVATE reacollab_net)

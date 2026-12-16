@@ -47,7 +47,7 @@ void SessionClient::Connect(const ConnectParams& params) {
   params_ = params;
   if (!sameIdentity) token_.clear();
   ResetSessionState();
-  if (listener_) listener_->OnSessionEnded();
+  for (SessionListener* l : listeners_) l->OnSessionEnded();
   everConnected_ = false;
   attempt_ = 0;
   OpenTransport();
@@ -64,11 +64,12 @@ void SessionClient::Disconnect() {
   state_ = ConnState::Disconnected;
   status_ = "Disconnected";
   ResetSessionState();
-  if (listener_) listener_->OnSessionEnded();
+  for (SessionListener* l : listeners_) l->OnSessionEnded();
 }
 
 void SessionClient::ResetSessionState() {
   users_.clear();
+  manifests_.clear();
   locks_.clear();
   pendingRequests_.clear();
   pendingKeys_.clear();
@@ -118,7 +119,8 @@ void SessionClient::LoseConnection(const std::string& reason) {
   pendingRequests_.clear();
   pendingKeys_.clear();
   quietRequests_.clear();
-  if (wasConnected && listener_) listener_->OnConnectionLost();
+  if (wasConnected)
+    for (SessionListener* l : listeners_) l->OnConnectionLost();
   if (retryWithPassword_) {  // token was rejected: retry right away with the password
     state_ = ConnState::Reconnecting;
     nextAttempt_ = clock_();
@@ -157,18 +159,23 @@ void SessionClient::OnMessage(const std::string& text) {
       proto::User u = proto::ParseUserEvent(in->body);
       u.online = in->type == "user.joined";
       UpsertUser(u);
+    } else if (in->type == "plugin.manifest") {
+      proto::UserManifest m = proto::ParsePluginManifest(in->body);
+      if (!m.userId.empty()) manifests_[m.userId] = std::move(m);
+      for (SessionListener* l : listeners_) l->OnSessionMessage(*in);
     } else if (in->type == "presence") {
       auto [id, p] = proto::ParsePresence(in->body);
       for (auto& u : users_)
         if (u.id == id) u.presence = p;
     } else if (in->type == "op.ack" || in->type == "op.reject" || in->type == "op.broadcast" ||
                in->type == "sync.ops" || in->type == "sync.snapshot" || in->type == "history.result" ||
-               in->type == "state.result") {
-      if (listener_) listener_->OnSessionMessage(*in);
+               in->type == "state.result" || in->type == "plugin.request" || in->type == "plugin.offer" ||
+               in->type == "plugin.decline" || in->type == "plugin.received") {
+      for (SessionListener* l : listeners_) l->OnSessionMessage(*in);
     } else if (in->type == "error") {
       const auto e = proto::ParseError(in->body);
       AddNotice(Notice{clock_(), {}, {}, DescribeError(e)});
-      if (listener_) listener_->OnSessionMessage(*in);
+      for (SessionListener* l : listeners_) l->OnSessionMessage(*in);
     }
     // pong: nothing to do (lastRecv_ already updated).
   } catch (const nlohmann::json::exception&) {
@@ -186,6 +193,9 @@ void SessionClient::HandleWelcome(const proto::Incoming& in) {
   seq_ = w.seq;
   serverVersion_ = w.serverVersion;
   users_ = w.users;
+  manifests_.clear();
+  for (auto& m : w.manifests)
+    if (!m.userId.empty()) manifests_[m.userId] = std::move(m);
   locks_.clear();
   for (const auto& l : w.locks) locks_[l.object.Key()] = l;
   pendingRelease_.clear();
@@ -198,7 +208,7 @@ void SessionClient::HandleWelcome(const proto::Incoming& in) {
       ScheduleRelease(key, l.object);
   RequestMissingLocks();
   presenceDirty_ = true;
-  if (listener_) listener_->OnSessionStarted();
+  for (SessionListener* l : listeners_) l->OnSessionStarted();
 }
 
 void SessionClient::HandleHandshakeError(const proto::Incoming& in) {
@@ -320,7 +330,7 @@ void SessionClient::HandleLockResult(const proto::Incoming& in) {
     if (!quiet)
       AddNotice(Notice{clock_(), d.object, UserName(d.holder), "locked by " + UserName(d.holder)});
   }
-  if (listener_) listener_->OnLocksChanged();
+  for (SessionListener* l : listeners_) l->OnLocksChanged();
 }
 
 std::string SessionClient::RequestLocks(const std::vector<ObjectRef>& objs, int64_t ttlMs, bool quiet, bool atomic) {
@@ -349,7 +359,7 @@ void SessionClient::HandleLockChanged(const proto::Incoming& in) {
     }
   }
   if (freed) RequestMissingLocks();  // a selected track became free: take it
-  if (listener_) listener_->OnLocksChanged();
+  for (SessionListener* l : listeners_) l->OnLocksChanged();
 }
 
 void SessionClient::ScheduleRelease(const std::string& key, const ObjectRef& o) {

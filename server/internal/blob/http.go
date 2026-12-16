@@ -18,17 +18,22 @@ type Authenticator interface {
 	SessionForToken(token string) (session string, ok bool)
 }
 
-// Handler serves PUT/GET/HEAD /blobs/{hash} for the session of the bearer token.
+// Handler serves PUT/GET/HEAD <Prefix>/{hash} for the session of the bearer token.
 type Handler struct {
 	Store  *Store
 	Auth   Authenticator
 	Logger *slog.Logger
+	Prefix string // "/blobs" when empty; plugin packages use "/packages"
 }
 
 // Register adds the blob routes to mux.
 func (h *Handler) Register(mux *http.ServeMux) {
-	mux.HandleFunc("PUT /blobs/{hash}", h.put)
-	mux.HandleFunc("GET /blobs/{hash}", h.get) // also serves HEAD
+	prefix := h.Prefix
+	if prefix == "" {
+		prefix = "/blobs"
+	}
+	mux.HandleFunc("PUT "+prefix+"/{hash}", h.put)
+	mux.HandleFunc("GET "+prefix+"/{hash}", h.get) // also serves HEAD
 }
 
 func (h *Handler) session(w http.ResponseWriter, r *http.Request) (string, bool) {

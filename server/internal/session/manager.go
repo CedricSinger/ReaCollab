@@ -30,6 +30,9 @@ type Options struct {
 	MaxLocksPerReq    int           // (1000)
 	AuthFailureDelay  time.Duration // delay before answering a failed login (500ms)
 	CreatePassword    string        // if set, creating sessions requires it
+	PluginTTL         time.Duration // open plugin requests and their packages are dropped after this (24h)
+	MaxPluginRequests int           // open plugin requests per user (100)
+	Packages          *blob.Store   // plugin packages; nil: plugin offers are refused
 	ServerVersion     string
 	Now               func() time.Time
 }
@@ -55,6 +58,12 @@ func (o *Options) defaults() {
 	}
 	if o.AuthFailureDelay == 0 {
 		o.AuthFailureDelay = 500 * time.Millisecond
+	}
+	if o.PluginTTL == 0 {
+		o.PluginTTL = 24 * time.Hour
+	}
+	if o.MaxPluginRequests == 0 {
+		o.MaxPluginRequests = 100
 	}
 	if o.Now == nil {
 		o.Now = time.Now
@@ -121,7 +130,8 @@ func (m *Manager) session(name string) *Session {
 	defer m.mu.Unlock()
 	s, ok := m.sessions[name]
 	if !ok {
-		s = &Session{name: name, m: m, locks: lock.New(m.opts.Now), members: map[string]*member{}}
+		s = &Session{name: name, m: m, locks: lock.New(m.opts.Now), members: map[string]*member{},
+			manifests: map[string]*protocol.UserManifest{}, requests: map[string]*pluginRequest{}}
 		m.sessions[name] = s
 	}
 	return s

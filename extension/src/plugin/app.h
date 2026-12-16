@@ -1,13 +1,19 @@
 #pragma once
 
+#include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
+#include "core/fxfiles.h"
+#include "core/plugin_sync.h"
 #include "core/session_client.h"
 #include "core/sync_engine.h"
 #include "net/blob_client.h"
 #include "net/ws_transport.h"
+#include "plugin/fx_access.h"
+#include "plugin/plugin_host.h"
 #include "plugin/project.h"
 #include "plugin/reaper_project.h"
 
@@ -29,10 +35,27 @@ struct Settings {
   std::string password;
   bool create = false;
   std::string mediaFolder;  // downloads and the hash cache
+  // Plug-ins (§12): files registered for plug-ins go to the plugin data folder; packages are
+  // installed into installFolders (format -> folder) unless larger than maxPackageMB.
+  std::string pluginDataFolder;
+  std::map<std::string, std::string> installFolders;
+  int maxPackageMB = 2048;
   SyncEngine::DeferMode deferMode = SyncEngine::DeferMode::Always;  // saved on change
 
   void Load();
   void Save() const;
+};
+
+// The FX of the selected track, for the "Plugin files" part of the plugins window.
+struct FxFileRow {
+  fx::Info fx;
+  bool readable = false;  // paths in its state can be found and replaced
+  std::vector<fxfiles::Entry> files;
+};
+struct TrackFxView {
+  std::string trackGuid;
+  std::string trackName;
+  std::vector<FxFileRow> rows;
 };
 
 // One row of the track table in the UI.
@@ -57,6 +80,7 @@ class App {
   void OnTimer();
   void ToggleWindow();
   void ToggleHistory();
+  void TogglePlugins();
   // Actions "ReaCollab: Undo/Redo": collab undo in a session, REAPER's undo otherwise.
   void Undo();
   void Redo();
@@ -69,6 +93,18 @@ class App {
   std::string Connect(const Settings& s);
   void Disconnect();
   void SetDeferMode(SyncEngine::DeferMode m);
+
+  // Plug-ins (§12).
+  PluginSync& Plugins() { return plugins_; }
+  ReaperPluginHost& PluginHost() { return pluginHost_; }
+  // Shows the disclaimer once (a modal dialog: not inside an ImGui frame). False: declined.
+  bool ConfirmPluginDisclaimer();
+  void ApplyPluginSettings();  // after the settings changed
+  std::optional<TrackFxView> SelectedTrackFx() const;
+  std::vector<std::string> FxFileCandidates(const std::string& trackGuid, const std::string& fxGuid) const;
+  // Registers a file for an FX once it is hashed; removes a registration.
+  void AddFxFile(const std::string& trackGuid, const std::string& fxGuid, const std::string& path);
+  void RemoveFxFile(const std::string& trackGuid, const std::string& fxGuid, const std::string& path);
 
   SessionClient& Client() { return client_; }
   const SyncEngine& Sync() const { return engine_; }
@@ -88,6 +124,8 @@ class App {
   void SyncProjectState(double now);
   void Tick();
   void ReportError(const char* what);
+  void ProcessPendingFxFiles();
+  void Tell(const std::string& text);
 
   Settings settings_;
   net::WsTransport transport_;
@@ -96,6 +134,12 @@ class App {
   ReaperProject project_;
   net::BlobClient blobs_;
   SyncEngine engine_;
+  ReaperPluginHost pluginHost_;
+  PluginSync plugins_;
+  struct PendingFxFile {
+    std::string trackGuid, fxGuid, path;
+  };
+  std::vector<PendingFxFile> pendingFxFiles_;
   std::string httpBase_;
   std::string blobToken_;
   std::unique_ptr<ControlSurface> surface_;

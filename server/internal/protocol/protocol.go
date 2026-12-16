@@ -38,6 +38,12 @@ const (
 	TypePresence     = "presence"
 	TypeUserJoined   = "user.joined"
 	TypeUserLeft     = "user.left"
+
+	TypePluginManifest = "plugin.manifest"
+	TypePluginRequest  = "plugin.request"
+	TypePluginOffer    = "plugin.offer"
+	TypePluginDecline  = "plugin.decline"
+	TypePluginReceived = "plugin.received"
 )
 
 // Error codes used in "error" messages.
@@ -48,6 +54,7 @@ const (
 	ErrSessionNotFound    = "session_not_found"
 	ErrForbidden          = "forbidden"
 	ErrNotImplemented     = "not_implemented"
+	ErrNotFound           = "not_found"
 	ErrInternal           = "internal"
 )
 
@@ -168,6 +175,8 @@ type Welcome struct {
 	Users         []User     `json:"users"`
 	Locks         []LockInfo `json:"locks"`
 	ServerVersion string     `json:"server_version"`
+	// Plugin manifests of the users who sent one since the server started.
+	Manifests []UserManifest `json:"manifests"`
 }
 
 // PresenceMsg is sent by a client (UserID ignored) and broadcast by the server.
@@ -477,6 +486,153 @@ func validateOp(op *Op) error {
 	}
 	if op.Kind != KindUndo && op.Kind != KindRedo && op.RevertsOpID != nil {
 		return errors.New("reverts_op_id only allowed for undo/redo")
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Plugins
+// ---------------------------------------------------------------------------
+
+// Limits of plugin messages.
+const (
+	MaxManifestPlugins = 20000
+	MaxPluginField     = 1024 // bytes per string field
+	MaxRequestID       = 64
+)
+
+// PluginEntry describes one installed plugin (or the plugin a request is about).
+type PluginEntry struct {
+	Format     string `json:"format"` // VST, VST3, CLAP, AU, JS, LV2, DX
+	Name       string `json:"name"`
+	Ident      string `json:"ident,omitempty"`
+	File       string `json:"file,omitempty"`
+	Version    string `json:"version,omitempty"`
+	Instrument bool   `json:"instrument,omitempty"`
+}
+
+// UserManifest is the plugin list of one user.
+type UserManifest struct {
+	UserID   string        `json:"user_id"`
+	Platform string        `json:"platform"` // windows, macos, linux
+	Arch     string        `json:"arch"`     // x86_64, arm64, ...
+	Plugins  []PluginEntry `json:"plugins"`
+}
+
+// PluginManifest is sent by a client (UserID ignored) and broadcast by the server.
+type PluginManifest struct {
+	Envelope
+	UserManifest
+}
+
+// PluginRequest asks another user for a plugin (To); the server forwards it with From.
+type PluginRequest struct {
+	Envelope
+	RequestID string      `json:"request_id"`
+	To        string      `json:"to,omitempty"`
+	From      string      `json:"from,omitempty"`
+	Plugin    PluginEntry `json:"plugin"`
+}
+
+// PluginPackage describes an uploaded plugin package (PUT /packages/{hash}).
+type PluginPackage struct {
+	Hash     string `json:"hash"`
+	Size     int64  `json:"size"`
+	Format   string `json:"format"`
+	Name     string `json:"name"`
+	Version  string `json:"version,omitempty"`
+	Platform string `json:"platform"`
+	Arch     string `json:"arch"`
+}
+
+// PluginOffer answers a request with a package. Only the user a request was
+// sent to can offer; the server forwards it to the requester.
+type PluginOffer struct {
+	Envelope
+	RequestID string        `json:"request_id"`
+	From      string        `json:"from,omitempty"`
+	Package   PluginPackage `json:"package"`
+}
+
+// PluginDecline ends a request: the owner refuses it, or the requester
+// discards it (or its offer). The server forwards it to the other side.
+type PluginDecline struct {
+	Envelope
+	RequestID string `json:"request_id"`
+	From      string `json:"from,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+// PluginReceived tells the server that the requester has the package; the
+// server deletes it and tells the owner (From: the requester).
+type PluginReceived struct {
+	Envelope
+	RequestID string `json:"request_id"`
+	From      string `json:"from,omitempty"`
+}
+
+func checkField(name, v string, required bool) error {
+	if required && strings.TrimSpace(v) == "" {
+		return fmt.Errorf("%s is required", name)
+	}
+	if len(v) > MaxPluginField {
+		return fmt.Errorf("%s is longer than %d bytes", name, MaxPluginField)
+	}
+	return nil
+}
+
+// Validate checks a plugin entry's fields.
+func (p *PluginEntry) Validate() error {
+	for _, f := range []struct {
+		name, v  string
+		required bool
+	}{{"format", p.Format, true}, {"name", p.Name, true}, {"ident", p.Ident, false}, {"file", p.File, false}, {"version", p.Version, false}} {
+		if err := checkField(f.name, f.v, f.required); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Validate checks a manifest's structure.
+func (m *UserManifest) Validate() error {
+	if err := checkField("platform", m.Platform, true); err != nil {
+		return err
+	}
+	if err := checkField("arch", m.Arch, true); err != nil {
+		return err
+	}
+	if len(m.Plugins) > MaxManifestPlugins {
+		return fmt.Errorf("manifest has %d plugins (max %d)", len(m.Plugins), MaxManifestPlugins)
+	}
+	for i := range m.Plugins {
+		if err := m.Plugins[i].Validate(); err != nil {
+			return fmt.Errorf("plugin %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// ValidRequestID reports whether s is an acceptable request id.
+func ValidRequestID(s string) bool {
+	return strings.TrimSpace(s) != "" && len(s) <= MaxRequestID
+}
+
+// Validate checks a package description.
+func (p *PluginPackage) Validate() error {
+	if !ValidHash(p.Hash) {
+		return fmt.Errorf("invalid package hash %q", p.Hash)
+	}
+	if p.Size <= 0 {
+		return errors.New("package size must be positive")
+	}
+	for _, f := range []struct {
+		name, v  string
+		required bool
+	}{{"format", p.Format, true}, {"name", p.Name, true}, {"version", p.Version, false}, {"platform", p.Platform, true}, {"arch", p.Arch, true}} {
+		if err := checkField(f.name, f.v, f.required); err != nil {
+			return err
+		}
 	}
 	return nil
 }

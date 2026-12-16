@@ -54,6 +54,9 @@ class Project {
   // Description of the latest local action (REAPER's undo description), used as the label
   // of the next transaction. Best effort; may be empty.
   virtual std::string UndoLabel() { return {}; }
+  // Problems the last Apply() ran into (e.g. a plugin did not take a rewritten file path);
+  // reported as notices. Clears the list.
+  virtual std::vector<std::pair<proto::ObjectRef, std::string>> TakeWarnings() { return {}; }
 };
 
 // HTTP blob access. Results come back through SyncEngine::OnBlobFetched / OnBlobStored.
@@ -73,6 +76,8 @@ class MediaTransfer {
   // Gets a local copy. States referencing it are applied without waiting (the item shows
   // as offline); the engine applies them again once the file is there.
   virtual void Download(const media::Ref& ref) = 0;
+  // A file registered for a plugin (§12.4): stored in the plugin data folder instead.
+  virtual void DownloadPluginFile(const media::Ref& ref) { Download(ref); }
   virtual bool HasLocal(const std::string& hash) = 0;
 };
 
@@ -118,6 +123,11 @@ class SyncEngine : public SessionListener {
 
   // Without media support (nullptr) paths stay as they are and nothing is transferred.
   void SetMedia(MediaTransfer* media) { media_ = media; }
+  // Called with the local states each time the engine reads the project to find changes
+  // (e.g. to see which plugins the project uses).
+  void SetStatesObserver(std::function<void(const std::map<std::string, LocalObject>&)> f) {
+    statesObserver_ = std::move(f);
+  }
   void OnMediaUploaded(const std::string& hash, bool ok);
   void OnMediaReady(const std::string& hash);
   size_t MediaUploads() const;               // files the next transaction waits for
@@ -275,6 +285,7 @@ class SyncEngine : public SessionListener {
   int lastCount_ = -1;
 
   MediaTransfer* media_ = nullptr;
+  std::function<void(const std::map<std::string, LocalObject>&)> statesObserver_;
   std::set<std::string> mediaOnServer_;  // hashes the server is known to have
   std::set<std::string> downloading_;
   std::set<std::string> refresh_;  // object keys to apply again: their media arrived

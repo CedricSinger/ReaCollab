@@ -10,6 +10,7 @@
 #include <ixwebsocket/IXHttpClient.h>
 
 #include "core/sha256.h"
+#include "net/fs_util.h"
 
 namespace reacollab::net {
 
@@ -18,25 +19,6 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr double kMaxBackoff = 60;
-
-// Paths are UTF-8 everywhere (REAPER's chunks and API); std::filesystem needs to be told
-// on Windows, where a plain std::string would be read in the ANSI code page.
-fs::path P(const std::string& utf8) {
-#ifdef _WIN32
-  return fs::path(std::u8string(utf8.begin(), utf8.end()));
-#else
-  return fs::path(utf8);
-#endif
-}
-
-std::string U8(const fs::path& p) {
-#ifdef _WIN32
-  const auto u = p.u8string();
-  return std::string(u.begin(), u.end());
-#else
-  return p.string();
-#endif
-}
 
 double Now() {
   using namespace std::chrono;
@@ -116,6 +98,7 @@ void MediaLibrary::SetRoot(const std::string& root) {
   fs::create_directories(P(root), ec);
   std::lock_guard<std::mutex> lock(mu_);
   cacheFile_ = root.empty() ? std::string() : U8(P(root) / "hash-cache.tsv");
+  packageDir_ = root.empty() ? std::string() : U8(P(root) / "packages");
   LoadCache();
 }
 
@@ -146,6 +129,16 @@ void MediaLibrary::AddEntryLocked(const std::string& path, const Entry& e) {
   if (cacheFile_.empty() || path.find_first_of("\t\r\n") != std::string::npos) return;
   std::ofstream f(P(cacheFile_), std::ios::binary | std::ios::app);
   f << e.hash << '\t' << e.size << '\t' << e.mtime << '\t' << path << '\n';
+}
+
+void MediaLibrary::SetPluginDataRoot(const std::string& folder) {
+  std::lock_guard<std::mutex> lock(mu_);
+  pluginDataRoot_ = folder;
+}
+
+std::string MediaLibrary::PackageFolder() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return packageDir_;
 }
 
 void MediaLibrary::Configure(const std::string& httpBase, const std::string& token, const std::string& session) {
@@ -213,6 +206,19 @@ std::string MediaLibrary::LocalPath(const media::Ref& ref) {
   return DownloadPathLocked(ref);
 }
 
+std::string MediaLibrary::PluginDataPath(const media::Ref& ref) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (HasLocalLocked(ref.hash)) return byHash_.at(ref.hash);
+  return DestLocked(MakeJob(false, ref.hash, ref.fileName, Kind::PluginFile));
+}
+
+std::string MediaLibrary::DestLocked(const Job& job) const {
+  if (job.kind == Kind::Package) return U8(P(packageDir_) / P(job.hash + ".zip"));
+  if (job.kind == Kind::PluginFile && !pluginDataRoot_.empty())
+    return U8(P(pluginDataRoot_) / job.hash / P(media::SafeName(job.fileName)));
+  return DownloadPathLocked({job.hash, job.fileName});
+}
+
 bool MediaLibrary::HasLocal(const std::string& hash) {
   std::lock_guard<std::mutex> lock(mu_);
   return HasLocalLocked(hash);
@@ -248,22 +254,59 @@ void MediaLibrary::HashLoop() {
 // Transfers
 // ---------------------------------------------------------------------------
 
+MediaLibrary::Job MediaLibrary::MakeJob(bool upload, std::string hash, std::string fileName, Kind kind, std::string path) {
+  Job j;
+  j.upload = upload;
+  j.hash = std::move(hash);
+  j.fileName = std::move(fileName);
+  j.kind = kind;
+  j.path = std::move(path);
+  return j;
+}
+
+std::string MediaLibrary::QueueKey(const Job& job) {
+  return (job.kind == Kind::Package ? "p:" : "m:") + job.hash;
+}
+
+// Under mu_.
+void MediaLibrary::Enqueue(Job job) {
+  if (!(job.upload ? queuedUploads_ : queuedDownloads_).insert(QueueKey(job)).second) return;
+  job.generation = generation_;
+  jobs_.push_back(std::move(job));
+  transferCv_.notify_all();
+}
+
 void MediaLibrary::Upload(const std::string& hash) {
   std::lock_guard<std::mutex> lock(mu_);
-  if (!queuedUploads_.insert(hash).second) return;
-  jobs_.push_back(Job{true, hash, {}, 0, 0, generation_});
-  transferCv_.notify_all();
+  Enqueue(MakeJob(true, hash));
 }
 
 void MediaLibrary::Download(const media::Ref& ref) {
   std::lock_guard<std::mutex> lock(mu_);
   if (HasLocalLocked(ref.hash)) {
-    results_.push_back(Result{false, ref.hash, true});
+    results_.push_back(Result{false, ref.hash, true, {}});
     return;
   }
-  if (!queuedDownloads_.insert(ref.hash).second) return;
-  jobs_.push_back(Job{false, ref.hash, ref.fileName, 0, 0, generation_});
-  transferCv_.notify_all();
+  Enqueue(MakeJob(false, ref.hash, ref.fileName));
+}
+
+void MediaLibrary::DownloadPluginFile(const media::Ref& ref) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (HasLocalLocked(ref.hash)) {
+    results_.push_back(Result{false, ref.hash, true, {}});
+    return;
+  }
+  Enqueue(MakeJob(false, ref.hash, ref.fileName, Kind::PluginFile));
+}
+
+void MediaLibrary::UploadPackage(const std::string& hash, const std::string& path) {
+  std::lock_guard<std::mutex> lock(mu_);
+  Enqueue(MakeJob(true, hash, {}, Kind::Package, path));
+}
+
+void MediaLibrary::DownloadPackage(const std::string& hash) {
+  std::lock_guard<std::mutex> lock(mu_);
+  Enqueue(MakeJob(false, hash, hash.substr(0, 12) + ".zip", Kind::Package));
 }
 
 void MediaLibrary::TransferLoop() {
@@ -309,8 +352,9 @@ void MediaLibrary::TransferLoop() {
       jobs_.push_back(job);
       continue;
     }
-    (job.upload ? queuedUploads_ : queuedDownloads_).erase(job.hash);
-    results_.push_back(Result{job.upload, job.hash, o == Outcome::Done});
+    (job.upload ? queuedUploads_ : queuedDownloads_).erase(QueueKey(job));
+    (job.kind == Kind::Package ? packageResults_ : results_)
+        .push_back(Result{job.upload, job.hash, o == Outcome::Done, job.upload ? job.path : DestLocked(job)});
   }
 }
 
@@ -321,15 +365,20 @@ MediaLibrary::Outcome MediaLibrary::RunUpload(const Job& job) {
     std::lock_guard<std::mutex> lock(mu_);
     base = httpBase_;
     token = token_;
-    auto h = byHash_.find(job.hash);
-    if (h == byHash_.end()) return Outcome::Failed;  // we never had it
-    path = h->second;
-    entry = byPath_[path];
+    if (job.kind == Kind::Package) {
+      path = job.path;
+    } else {
+      auto h = byHash_.find(job.hash);
+      if (h == byHash_.end()) return Outcome::Failed;  // we never had it
+      path = h->second;
+      entry = byPath_[path];
+    }
   }
   const auto st = Stat(path);
-  if (!st || st->size != entry.size || st->mtime != entry.mtime) return Outcome::Failed;  // changed since
+  if (!st) return Outcome::Failed;
+  if (job.kind != Kind::Package && (st->size != entry.size || st->mtime != entry.mtime)) return Outcome::Failed;  // changed since
   const uint64_t size = st->size;
-  const std::string url = base + "/blobs/" + job.hash;
+  const std::string url = base + (job.kind == Kind::Package ? "/packages/" : "/blobs/") + job.hash;
 
   ix::HttpClient http(false);
   auto prepare = [&](const std::string& verb) {
@@ -404,9 +453,9 @@ MediaLibrary::Outcome MediaLibrary::RunDownload(const Job& job) {
     std::lock_guard<std::mutex> lock(mu_);
     base = httpBase_;
     token = token_;
-    dest = DownloadPathLocked({job.hash, job.fileName});
+    dest = DestLocked(job);
   }
-  const std::string url = base + "/blobs/" + job.hash;
+  const std::string url = base + (job.kind == Kind::Package ? "/packages/" : "/blobs/") + job.hash;
   const std::string part = dest + ".part";
   std::error_code ec;
   fs::create_directories(P(dest).parent_path(), ec);
@@ -422,7 +471,9 @@ MediaLibrary::Outcome MediaLibrary::RunDownload(const Job& job) {
   };
 
   auto head = http.head(url, prepare(ix::HttpClient::kHead));
-  if (!Ok(head) || head->statusCode != 200) return Outcome::Retry;
+  if (!Ok(head)) return Outcome::Retry;
+  if (job.kind == Kind::Package && head->statusCode == 404) return Outcome::Failed;  // expired or withdrawn
+  if (head->statusCode != 200) return Outcome::Retry;
   const auto total = HeaderNumber(head, "Content-Length");
   if (!total) return Outcome::Retry;
 
@@ -487,6 +538,7 @@ MediaLibrary::Outcome MediaLibrary::RunDownload(const Job& job) {
   if (ec) return Outcome::Retry;
   const auto fin = Stat(dest);
   if (!fin) return Outcome::Retry;
+  if (job.kind == Kind::Package) return Outcome::Done;  // not a media file: not in the cache
   std::lock_guard<std::mutex> lock(mu_);
   AddEntryLocked(dest, Entry{fin->size, fin->mtime, job.hash});
   return Outcome::Done;
@@ -505,6 +557,18 @@ void MediaLibrary::Poll(SyncEngine& engine) {
   for (const auto& r : batch) {
     if (r.upload) engine.OnMediaUploaded(r.hash, r.ok);
     else if (r.ok) engine.OnMediaReady(r.hash);
+  }
+}
+
+void MediaLibrary::PollPackages(PluginSync& plugins) {
+  std::vector<Result> batch;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    batch.swap(packageResults_);
+  }
+  for (const auto& r : batch) {
+    if (r.upload) plugins.OnPackageUploaded(r.hash, r.ok);
+    else plugins.OnPackageDownloaded(r.hash, r.ok ? std::optional<std::string>(r.path) : std::nullopt);
   }
 }
 

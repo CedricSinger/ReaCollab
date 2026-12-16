@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "core/chunk.h"
+#include "core/fxfiles.h"
 #include "core/project_state.h"
 #include "core/sha256.h"
 
@@ -20,6 +21,15 @@ std::optional<std::string> HashOf(const std::map<std::string, LocalObject>& m, c
   auto it = m.find(key);
   if (it == m.end()) return std::nullopt;
   return Sha256Hex(it->second.state);
+}
+
+// Hashes of everything a state references: media of items and registered plugin files.
+std::vector<std::string> MediaHashes(const std::string& state) {
+  std::vector<std::string> out;
+  for (const auto& [h, name] : chunk::MediaRefs(state)) out.push_back(h);
+  for (const auto& [h, name] : fxfiles::Refs(state))
+    if (std::find(out.begin(), out.end(), h) == out.end()) out.push_back(h);
+  return out;
 }
 
 template <typename T>
@@ -524,6 +534,7 @@ void SyncEngine::ApplyAndRecord(std::vector<Change> changes, const std::map<std:
   if (project_.ChangeCount() != lastCount_) dirty_ = true;  // user edits not seen yet
   FetchMedia(changes);
   project_.Apply(changes);
+  for (const auto& [obj, text] : project_.TakeWarnings()) Tell(obj, text);
   const auto after = project_.ReadAll();
   lastCount_ = project_.ChangeCount();
 
@@ -569,6 +580,7 @@ bool SyncEngine::ServerHasProject() const {
 
 void SyncEngine::Detect() {
   const auto local = project_.ReadAll();
+  if (statesObserver_) statesObserver_(local);
   std::map<std::string, std::optional<std::string>> hashes;
   std::map<std::string, ObjectRef> refs;
   for (const auto& [key, lo] : local) {
@@ -672,7 +684,7 @@ void SyncEngine::Detect() {
       op.kind = serverHash ? "edit" : "create";
       op.afterHash = hashes[key];
       op.afterState = local.at(key).state;
-      for (const auto& [h, name] : chunk::MediaRefs(*op.afterState)) op.mediaRefs.push_back(h);
+      op.mediaRefs = MediaHashes(*op.afterState);
     }
     out.ops.push_back(std::move(op));
   }
@@ -840,6 +852,13 @@ void SyncEngine::FetchMedia(const std::vector<Change>& applied) {
       if (media_ && !downloading_.count(h) && !media_->HasLocal(h)) {
         downloading_.insert(h);
         media_->Download({h, name});
+      }
+    }
+    for (const auto& [h, name] : fxfiles::Refs(*c.state)) {
+      mediaOnServer_.insert(h);
+      if (media_ && !downloading_.count(h) && !media_->HasLocal(h)) {
+        downloading_.insert(h);
+        media_->DownloadPluginFile({h, name});
       }
     }
   }
@@ -1146,7 +1165,7 @@ void SyncEngine::SubmitRevert(PendingRevert& r) {
     op.afterHash = p.target;
     if (p.target) {
       op.afterState = r.states.at(*p.target);
-      for (const auto& [h, name] : chunk::MediaRefs(*op.afterState)) op.mediaRefs.push_back(h);
+      op.mediaRefs = MediaHashes(*op.afterState);
     }
     if (!p.revertsOpId.empty()) op.revertsOpId = p.revertsOpId;
     changes.push_back({p.ref, op.afterState});

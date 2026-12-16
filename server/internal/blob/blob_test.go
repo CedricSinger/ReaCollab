@@ -249,3 +249,58 @@ func TestHTTPRangeUpload(t *testing.T) {
 		}
 	}
 }
+
+func TestDeleteAndRemoveOlderThan(t *testing.T) {
+	s := newStore(t, 1024)
+	a, b := HashBytes([]byte("a")), HashBytes([]byte("b"))
+	for _, x := range []struct{ h, data string }{{a, "a"}, {b, "b"}} {
+		if _, err := s.Put("demo", x.h, strings.NewReader(x.data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Delete("demo", a); err != nil || s.Has("demo", a) {
+		t.Fatalf("delete: %v", err)
+	}
+	if err := s.Delete("demo", a); err != nil {
+		t.Fatalf("deleting a missing blob: %v", err)
+	}
+	if err := s.Delete("demo", "nohash"); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("invalid key: %v", err)
+	}
+	if n := s.RemoveOlderThan(time.Hour); n != 0 || !s.Has("demo", b) {
+		t.Fatalf("fresh blob removed: %d", n)
+	}
+	if n := s.RemoveOlderThan(-time.Second); n != 1 || s.Has("demo", b) {
+		t.Fatalf("old blob kept: %d", n)
+	}
+}
+
+func TestHandlerPrefix(t *testing.T) {
+	s := newStore(t, 1024)
+	h := &Handler{Store: s, Auth: fakeAuth{"good": "demo"}, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Prefix: "/packages"}
+	mux := http.NewServeMux()
+	h.Register(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	hash := HashBytes([]byte("pkg"))
+	req, _ := http.NewRequest(http.MethodPut, srv.URL+"/packages/"+hash, strings.NewReader("pkg"))
+	req.Header.Set("Authorization", "Bearer good")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("put: %d", resp.StatusCode)
+	}
+	req, _ = http.NewRequest(http.MethodGet, srv.URL+"/blobs/"+hash, nil)
+	req.Header.Set("Authorization", "Bearer good")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("/blobs must not be served: %d", resp.StatusCode)
+	}
+}

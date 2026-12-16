@@ -1,9 +1,11 @@
 #include "plugin/app.h"
 
+#include <algorithm>
 #include <chrono>
 
 #include <nlohmann/json.hpp>
 
+#include "core/media.h"
 #include "core/url.h"
 #include "core/version.h"
 #include "plugin/control_surface.h"
@@ -30,6 +32,7 @@ struct Action {
 Action g_actions[] = {
     {{0, "REACOLLAB_SHOW_WINDOW", "ReaCollab: Show window", nullptr}, &App::ToggleWindow},
     {{0, "REACOLLAB_SHOW_HISTORY", "ReaCollab: Show history", nullptr}, &App::ToggleHistory},
+    {{0, "REACOLLAB_SHOW_PLUGINS", "ReaCollab: Show plugins", nullptr}, &App::TogglePlugins},
     {{0, "REACOLLAB_UNDO", "ReaCollab: Undo", nullptr}, &App::Undo},
     {{0, "REACOLLAB_REDO", "ReaCollab: Redo", nullptr}, &App::Redo},
 };
@@ -78,6 +81,18 @@ void Settings::Load() {
   mediaFolder = ExtState("media_folder");
   if (mediaFolder.empty()) mediaFolder = std::string(GetResourcePath()) + "/ReaCollab";
   if (server.empty()) server = "localhost:8740";
+  pluginDataFolder = ExtState("plugin_data_folder");
+  if (pluginDataFolder.empty()) pluginDataFolder = mediaFolder + "/plugin-data";
+  for (const auto& f : InstallFormats()) {
+    std::string v = ExtState(("install_" + f).c_str());
+    installFolders[f] = v.empty() ? DefaultInstallFolder(f) : v;
+  }
+  if (const std::string mb = ExtState("max_package_mb"); !mb.empty()) {
+    try {
+      maxPackageMB = std::max(1, std::stoi(mb));
+    } catch (...) {
+    }
+  }
 }
 
 void Settings::Save() const {
@@ -86,6 +101,10 @@ void Settings::Save() const {
   SetExtState(kExtSection, "user_name", userName.c_str(), true);
   SetExtState(kExtSection, "create", create ? "1" : "0", true);
   SetExtState(kExtSection, "media_folder", mediaFolder.c_str(), true);
+  SetExtState(kExtSection, "plugin_data_folder", pluginDataFolder.c_str(), true);
+  for (const auto& [format, folder] : installFolders)
+    SetExtState(kExtSection, ("install_" + format).c_str(), folder.c_str(), true);
+  SetExtState(kExtSection, "max_package_mb", std::to_string(maxPackageMB).c_str(), true);
 }
 
 // ---------------------------------------------------------------------------
@@ -95,10 +114,17 @@ void Settings::Save() const {
 App::App()
     : client_(transport_, MonotonicSeconds),
       project_(media_),
-      engine_(client_, project_, blobs_, MonotonicSeconds) {
+      engine_(client_, project_, blobs_, MonotonicSeconds),
+      pluginHost_(media_, [this](const std::string& t) { Tell(t); }),
+      plugins_(client_, pluginHost_, MonotonicSeconds) {
   client_.SetListener(&engine_);
+  client_.AddListener(&plugins_);
   engine_.SetMedia(&media_);
+  engine_.SetStatesObserver([this](const std::map<std::string, LocalObject>& s) { plugins_.SetProjectStates(s); });
+  pluginHost_.SetSync(&plugins_);
 }
+
+void App::Tell(const std::string& text) { client_.AddNotice(Notice{MonotonicSeconds(), {}, {}, text}); }
 
 App::~App() = default;
 
@@ -109,6 +135,7 @@ bool App::Create(reaper_plugin_info_t* rec) {
   g_app->GetFunc = rec->GetFunc;
   g_app->settings_.Load();
   g_app->engine_.SetDeferMode(g_app->settings_.deferMode);
+  g_app->ApplyPluginSettings();
   g_app->window_ = std::make_unique<ui::SessionWindow>(*g_app);
   if (!g_app->Register(rec)) {
     Destroy();
@@ -181,6 +208,9 @@ void App::Tick() {
   }
   blobs_.Poll(engine_);
   media_.Poll(engine_);
+  media_.PollPackages(plugins_);
+  pluginHost_.Poll();
+  ProcessPendingFxFiles();
   SyncProjectState(now);
   const int play = GetPlayState();  // &1 playing, &2 paused, &4 recording
   engine_.SetTransport((play & 1) && !(play & 2), (play & 4) != 0);
@@ -205,6 +235,7 @@ void App::SyncProjectState(double now) {
 
 void App::ToggleWindow() { window_->Toggle(); }
 void App::ToggleHistory() { window_->ToggleHistory(); }
+void App::TogglePlugins() { window_->TogglePlugins(); }
 
 bool App::InSession() const {
   const ConnState s = client_.State();
@@ -265,6 +296,8 @@ std::string App::Connect(const Settings& s) {
   blobs_.Configure(httpBase_, client_.Token());
   media_.SetRoot(s.mediaFolder);
   media_.Configure(httpBase_, client_.Token(), s.session);
+  ApplyPluginSettings();
+  if (!plugins_.HasManifest() && !pluginHost_.Busy()) pluginHost_.RefreshManifest();
   client_.Connect(p);
   return "";
 }
@@ -275,6 +308,99 @@ void App::SetDeferMode(SyncEngine::DeferMode m) {
   settings_.deferMode = m;
   engine_.SetDeferMode(m);
   SetExtState(kExtSection, "defer_mode", ToString(m), true);
+}
+
+// ---------------------------------------------------------------------------
+// Plug-ins (§12)
+// ---------------------------------------------------------------------------
+
+bool App::ConfirmPluginDisclaimer() {
+  if (ExtState("plugin_disclaimer") == "1") return true;
+  const char* msg =
+      "Plug-ins are software by third parties.\n\n"
+      "- Only send plug-ins you may pass on: free or open-source ones, or ones whose license allows it. "
+      "Commercial plug-ins usually need a license of their own on every machine.\n"
+      "- Only install plug-ins from people you trust: a plug-in runs with your rights on your computer.\n"
+      "- ReaCollab checks neither licenses nor what a plug-in does. Existing plug-ins are never replaced.\n\n"
+      "Continue?";
+  if (ShowMessageBox(msg, "ReaCollab: Plug-ins", 1 /* OK, Cancel */) != 1) return false;
+  SetExtState(kExtSection, "plugin_disclaimer", "1", true);
+  return true;
+}
+
+void App::ApplyPluginSettings() {
+  net::InstallTargets t;
+  t.folders = settings_.installFolders;
+  t.extrasFolder = settings_.pluginDataFolder.empty() ? std::string() : settings_.pluginDataFolder + "/Extras";
+  t.maxUnpacked = uint64_t(settings_.maxPackageMB) << 20;
+  pluginHost_.SetTargets(std::move(t));
+  plugins_.SetMaxPackageSize(uint64_t(settings_.maxPackageMB) << 20);
+  media_.SetPluginDataRoot(settings_.pluginDataFolder);
+}
+
+std::optional<TrackFxView> App::SelectedTrackFx() const {
+  MediaTrack* tr = GetSelectedTrack(nullptr, 0);
+  if (!tr) return std::nullopt;
+  TrackFxView v;
+  v.trackGuid = fx::TrackGuid(tr);
+  v.trackName = TrackName(v.trackGuid);
+  const auto files = fxfiles::Parse(fx::Registrations(tr));
+  for (auto& info : fx::List(tr)) {
+    FxFileRow row;
+    row.readable = fx::Readable(info);
+    for (const auto& f : files)
+      if (f.fx == info.guid) row.files.push_back(f);
+    row.fx = std::move(info);
+    v.rows.push_back(std::move(row));
+  }
+  return v;
+}
+
+std::vector<std::string> App::FxFileCandidates(const std::string& trackGuid, const std::string& fxGuid) const {
+  MediaTrack* tr = fx::TrackByGuid(trackGuid);
+  const auto f = fx::Find(tr, fxGuid);
+  return f ? fx::Paths(tr, *f) : std::vector<std::string>{};
+}
+
+void App::AddFxFile(const std::string& trackGuid, const std::string& fxGuid, const std::string& path) {
+  for (const auto& p : pendingFxFiles_)
+    if (p.trackGuid == trackGuid && p.fxGuid == fxGuid && p.path == path) return;
+  pendingFxFiles_.push_back({trackGuid, fxGuid, path});
+  ProcessPendingFxFiles();
+}
+
+void App::RemoveFxFile(const std::string& trackGuid, const std::string& fxGuid, const std::string& path) {
+  MediaTrack* tr = fx::TrackByGuid(trackGuid);
+  if (!tr) return;
+  auto entries = fxfiles::Parse(fx::Registrations(tr));
+  std::erase_if(entries, [&](const fxfiles::Entry& e) { return e.fx == fxGuid && e.path == path; });
+  fx::SetRegistrations(tr, fxfiles::Format(entries));
+  MarkProjectDirty();
+}
+
+// Registrations wait for the file's hash (hashed on the media library's thread).
+void App::ProcessPendingFxFiles() {
+  for (size_t i = 0; i < pendingFxFiles_.size();) {
+    const PendingFxFile p = pendingFxFiles_[i];
+    bool pending = false;
+    const auto ref = media_.RefForPath(p.path, pending);
+    if (pending) {
+      ++i;
+      continue;
+    }
+    pendingFxFiles_.erase(pendingFxFiles_.begin() + std::ptrdiff_t(i));
+    MediaTrack* tr = fx::TrackByGuid(p.trackGuid);
+    if (!tr) continue;
+    if (!ref) {
+      Tell("Cannot read " + p.path + ".");
+      continue;
+    }
+    auto entries = fxfiles::Parse(fx::Registrations(tr));
+    std::erase_if(entries, [&](const fxfiles::Entry& e) { return e.fx == p.fxGuid && e.path == p.path; });
+    entries.push_back({p.fxGuid, ref->hash, media::BaseName(p.path), p.path});
+    fx::SetRegistrations(tr, fxfiles::Format(entries));
+    MarkProjectDirty();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -351,6 +477,27 @@ std::string App::StatusJson() const {
   for (const auto& n : client_.Notices())
     notices.push_back({{"object", n.object.id}, {"holder_name", n.holderName}, {"text", n.text}});
   j["notices"] = notices;
+  json plugins;
+  plugins["manifest"] = plugins_.HasManifest() ? json(plugins_.LocalManifest().plugins.size()) : json(nullptr);
+  json missing = json::array();
+  for (const auto& m : plugins_.Missing()) {
+    json owners = json::array();
+    for (const auto& o : m.owners)
+      owners.push_back({{"user_id", o.userId}, {"online", o.online}, {"incompatible", o.incompatible}});
+    missing.push_back({{"plugin", m.fx.Display()}, {"tracks", m.tracks}, {"owners", owners}});
+  }
+  plugins["missing"] = missing;
+  json transfers = json::array();
+  for (const auto& t : plugins_.Transfers())
+    transfers.push_back({{"id", t.id},
+                         {"mine", t.mine},
+                         {"peer", t.peer},
+                         {"plugin", t.plugin.name},
+                         {"format", t.plugin.format},
+                         {"state", ToString(t.state)},
+                         {"message", t.message}});
+  plugins["transfers"] = transfers;
+  j["plugins"] = plugins;
   return j.dump(-1, ' ', false, json::error_handler_t::replace);
 }
 

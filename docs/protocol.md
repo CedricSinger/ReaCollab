@@ -10,6 +10,7 @@ This document is the reference for client ↔ server communication. It must stay
 | `GET /ws` | WebSocket, JSON text frames, one message per frame |
 | `PUT /blobs/{sha256}` | upload a blob (state, media, plugin package) |
 | `GET /blobs/{sha256}`, `HEAD /blobs/{sha256}` | download / check a blob; supports `Range` for resuming |
+| `PUT`/`GET`/`HEAD /packages/{sha256}` | plugin packages (M7): same rules as `/blobs`, separate store, short-lived |
 | `GET /healthz` | liveness: `{"status":"ok","version":"…","protocol":1}` |
 
 Blob requests need `Authorization: Bearer <token>` (from `welcome`). Blobs are partitioned per
@@ -99,8 +100,11 @@ Response:
   "seq": 1042, "server_version": "0.2.0",
   "users": [ { "id": "uuid", "name": "Alice", "color": "#e6194b", "online": true,
                "presence": { "play_state": "stopped", "cursor": 12.5, "selected_tracks": ["{…}"] } } ],
-  "locks": [ { "object": { "type": "track", "id": "{…}" }, "holder": "uuid" } ] }
+  "locks": [ { "object": { "type": "track", "id": "{…}" }, "holder": "uuid" } ],
+  "manifests": [ { "user_id": "uuid", "platform": "windows", "arch": "x86_64", "plugins": [ … ] } ] }
 ```
+
+`manifests`: the plugin lists of the users who sent one since the server started (see Plugins).
 
 `seq` is the session's current sequence number. A client that already has local state sends
 `sync.since` next; a fresh client requests `sync.since` with `last_seq: -1` (→ snapshot).
@@ -267,7 +271,85 @@ the states with `GET /blobs/{hash}` (used to restore the project to a point in h
   "objects": [ { "object": {…}, "hash": "sha256", "seq": 998 } ] }
 ```
 
+## Plugins (M7)
+
+### Manifests
+
+A client sends the plugins installed on its machine after every connect, and again after a
+rescan. The server keeps the latest manifest per user in memory (it does not survive a restart),
+broadcasts it to everyone else and includes all manifests in `welcome`.
+
+```json
+{ "type": "plugin.manifest", "id": "7", "v": 1,
+  "platform": "macos", "arch": "arm64",
+  "plugins": [ { "format": "VST3", "name": "Surge XT (Surge Synth Team)", "ident": "Surge XT.vst3",
+                 "file": "Surge XT.vst3", "version": "1.3.4", "instrument": true } ] }
+```
+
+The broadcast carries `user_id` (ignored when a client sends it). `format`: `VST`, `VST3`, `CLAP`,
+`AU`, `JS`, `LV2`, `DX`; `name` without REAPER's prefix (`VST3i: `); `ident` as REAPER reports it
+(`EnumInstalledFX`); `version` when known. Limits: 20 000 plugins, 1 KiB per string field;
+`platform` and `arch` are required (`windows`/`macos`/`linux`, `x86_64`/`arm64`/…).
+
+### Transfer
+
+Nothing is sent without the owner's consent. A transfer is one request id (chosen by the
+requester, 1–64 characters, unique among open requests of the session):
+
+1. Requester → server: `plugin.request` with `to` (an online user) and the `plugin` entry from
+   that user's manifest. The server forwards it to `to`, adding `from`.
+2. Owner: packs the plugin, uploads the package with `PUT /packages/{sha256}`, then sends
+   `plugin.offer` with the package description. Only the user a request was sent to may offer, and
+   only after the upload is complete. The server forwards it to the requester, adding `from`.
+3. Requester: downloads `GET /packages/{sha256}` (after the user agreed), installs, and sends
+   `plugin.received`. The server deletes the package and tells the owner (`from`: the requester).
+
+Either side ends a request with `plugin.decline` (owner: refuses; requester: discards the request
+or the offer); the server forwards it, adding `from`, and deletes an uploaded package.
+
+```json
+{ "type": "plugin.request", "id": "8", "v": 1, "request_id": "r-1a2b", "to": "uuid",
+  "plugin": { "format": "VST3", "name": "Surge XT (Surge Synth Team)", "file": "Surge XT.vst3" } }
+{ "type": "plugin.offer", "id": "9", "v": 1, "request_id": "r-1a2b",
+  "package": { "hash": "sha256", "size": 48213992, "format": "VST3", "name": "Surge XT (Surge Synth Team)",
+               "version": "1.3.4", "platform": "macos", "arch": "arm64" } }
+{ "type": "plugin.decline", "id": "10", "v": 1, "request_id": "r-1a2b", "reason": "not available" }
+{ "type": "plugin.received", "id": "11", "v": 1, "request_id": "r-1a2b" }
+```
+
+Errors (`error` with the message's `id`): `bad_request` (invalid fields, own user as `to`,
+request id in use, more than 100 open requests, offer before the upload), `not_found` (no such
+request, or the other side is not online). Open requests and packages that were not picked up
+are deleted after `REACOLLAB_PLUGIN_TTL` (default 24 h); requests are kept in memory only.
+
+### Packages
+
+A package is a ZIP file (deflate, no ZIP64, so below 4 GiB):
+
+| Entry | |
+|---|---|
+| `reacollab-package.json` | `{"format", "name", "version", "items": [...], "extras": [...]}` |
+| `plugin/<item>` | the plugin: a file or a bundle folder (`Foo.vst3/…`); JSFX by their path below `Effects/` |
+| `extra/<name>` | files or folders the owner added (presets, data) |
+
+Unix modes are kept (executables, symlinks inside macOS bundles). Receivers refuse entries with
+absolute paths, `..`, backslashes or drive letters, symlinks that point outside the package, and
+anything that would replace an existing file.
+
+## Plugin data files (M7)
+
+Files a plugin loads by path (samples, impulse responses) can be registered per FX. A track's
+registrations travel in its normalized state as one line before the closing `>`:
+
+```
+RCFXFILES v1;{FX GUID}|<sha256>|<file name>|<path on the sender's machine>;...
+```
+
+Fields are percent-encoded (`%`, `|`, `;`, blanks, quotes, control characters). The files are
+media: their hashes are listed in `media_refs` and they are uploaded to `/blobs` before the
+transaction. Receivers download them into their plugin data folder and replace the sender's path
+in the plugin's state by their own.
+
 ## Not implemented yet
 
-`plugin.manifest`, `plugin.request`, `plugin.offer`, `plugin.decline` (M7) are answered with
-`error` / `not_implemented`. `render.status` (M8, server to client) is not sent yet.
+`render.status` (M8, server to client) is not sent yet.

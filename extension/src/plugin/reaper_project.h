@@ -21,11 +21,15 @@ class ReaperProject : public Project {
   void Apply(const std::vector<Change>& changes) override;
   std::string DisplayName(const proto::ObjectRef& o) override;
   std::string UndoLabel() override;
+  std::vector<std::pair<proto::ObjectRef, std::string>> TakeWarnings() override;
 
  private:
   std::string ReadChunk(MediaTrack* tr);
   void ApplyTrackList(const std::string& state);
   std::string ProjectDir();
+  std::string AttachFxFiles(MediaTrack* tr, std::string state, bool& incomplete);
+  void LinkFxFiles(MediaTrack* tr, const proto::ObjectRef& obj, const std::string& state);
+  std::vector<std::pair<proto::ObjectRef, std::string>> warnings_;
   std::vector<char> buf_;
   net::MediaLibrary& media_;
 };

@@ -18,9 +18,12 @@
 #include "fake_project.h"
 #include <ixwebsocket/IXHttpClient.h>
 
+#include "core/fxfiles.h"
+#include "core/plugin_sync.h"
 #include "core/sha256.h"
 #include "net/blob_client.h"
 #include "net/media_library.h"
+#include "net/plugin_files.h"
 #include "net/ws_transport.h"
 
 using namespace reacollab;
@@ -74,6 +77,7 @@ struct SyncPeer {
   std::string token;
   net::MediaLibrary* media = nullptr;
   std::string session;
+  std::function<void()> extra;  // more polling (plug-ins)
 
   SyncPeer(SessionClient::Timing t, SyncEngine::Timing st, std::string http)
       : client(transport, Now, t), engine(client, project, blobs, Now, st), httpBase(std::move(http)) {
@@ -90,6 +94,7 @@ struct SyncPeer {
       media->Configure(httpBase, token, session);
       media->Poll(engine);
     }
+    if (extra) extra();
     client.Tick();
     engine.Tick();
   }
@@ -388,6 +393,153 @@ void MediaScenario(const ServerUrl& url, const std::string& session) {
   fs::remove_all(tmp);
 }
 
+// PluginHost with the real disk and network code (what the extension does, minus REAPER).
+struct TestPluginHost : PluginHost {
+  net::MediaLibrary& media;
+  PluginSync* sync = nullptr;
+  std::map<std::string, std::string> index;
+  net::InstallTargets targets;
+  int rescans = 0;
+  net::Worker worker;
+  explicit TestPluginHost(net::MediaLibrary& m) : media(m) {}
+
+  std::vector<PackItem> PluginFiles(const proto::PluginEntry& e) override {
+    return net::PluginItems(e, net::ResolvePluginPath(e, index, ""), "");
+  }
+  void Pack(const std::string& job, const PackJob& j) override {
+    const std::string dir = media.PackageFolder();
+    worker.Run([this, job, j, dir]() -> net::Worker::Done {
+      std::string error;
+      auto p = net::PackPlugin(j, dir, job, error);
+      return [this, job, p, error] { sync->OnPacked(job, p, error); };
+    });
+  }
+  void UploadPackage(const std::string& hash, const std::string& path) override { media.UploadPackage(hash, path); }
+  void DownloadPackage(const std::string& hash) override { media.DownloadPackage(hash); }
+  void Install(const std::string& job, const std::string& path, const proto::PluginPackage& p) override {
+    worker.Run([this, job, path, p]() -> net::Worker::Done {
+      std::string message;
+      const bool ok = net::InstallPackage(path, p, targets, message);
+      return [this, job, ok, message] { sync->OnInstalled(job, ok, message); };
+    });
+  }
+  void RemovePackage(const std::string& path) override {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+  }
+  void Rescan() override { ++rescans; }
+};
+
+// Plug-ins (M7): Bob misses Alice's VST3, asks for it, Alice sends it, Bob installs it. The
+// sample Alice registered for the plug-in reaches Bob's plugin data folder.
+void PluginScenario(const ServerUrl& url, const std::string& session) {
+  namespace fs = std::filesystem;
+  const fs::path tmp = fs::temp_directory_path() / ("reacollab-plugins-" + session);
+  fs::remove_all(tmp);
+  const std::string kA = "{00000000-0000-0000-0000-0000000000A3}";
+  SessionClient::Timing timing;
+  SyncEngine::Timing st;
+  st.debounce = 0.05;
+  st.rescanInterval = 0.2;
+  SyncPeer alice(timing, st, url.http), bob(timing, st, url.http);
+  net::MediaLibrary aliceMedia, bobMedia;
+  aliceMedia.SetRoot((tmp / "alice" / "media").string());
+  bobMedia.SetRoot((tmp / "bob" / "media").string());
+  bobMedia.SetPluginDataRoot((tmp / "bob" / "plugin data").string());
+  TestPluginHost aliceHost(aliceMedia), bobHost(bobMedia);
+  PluginSync alicePlugins(alice.client, aliceHost, Now), bobPlugins(bob.client, bobHost, Now);
+  aliceHost.sync = &alicePlugins;
+  bobHost.sync = &bobPlugins;
+  bobHost.targets.folders["VST3"] = (tmp / "bob" / "VST3").string();
+  bobHost.targets.extrasFolder = (tmp / "bob" / "plugin data" / "Extras").string();
+  for (auto [p, m, ps, h] : {std::tuple{&alice, &aliceMedia, &alicePlugins, &aliceHost},
+                             std::tuple{&bob, &bobMedia, &bobPlugins, &bobHost}}) {
+    p->media = m;
+    p->session = session;
+    p->engine.SetMedia(m);
+    p->client.AddListener(ps);
+    p->engine.SetStatesObserver([ps](const std::map<std::string, LocalObject>& s) { ps->SetProjectStates(s); });
+    p->extra = [m, ps, h] {
+      h->worker.Poll();
+      m->PollPackages(*ps);
+    };
+  }
+
+  // Alice's plug-in (a VST3 bundle) and a sample it loads.
+  const fs::path bundle = tmp / "alice" / "VST3" / "Thing.vst3";
+  const std::string binary = RandomBytes(400000, 3);
+  WriteFile(bundle / "Contents" / "x86_64-win" / "Thing.vst3", binary);
+  WriteFile(bundle / "Contents" / "Resources" / "moduleinfo.json", R"({"Version": "2.0.1"})");
+  aliceHost.index = net::IndexPluginFolders({(tmp / "alice" / "VST3").string()});
+  proto::UserManifest am;
+  am.plugins.push_back({"VST3", "Thing (Someone)", "Thing.vst3", "Thing.vst3", net::ReadPluginVersion(bundle.string()), false});
+  alicePlugins.SetLocalManifest(am);
+  bobPlugins.SetLocalManifest({});
+  const fs::path sample = tmp / "alice" / "Samples" / "kick.wav";
+  const std::string kick = RandomBytes(200000, 4);
+  WriteFile(sample, kick);
+  bool pending = false;
+  std::optional<media::Ref> sref;
+  EXPECT(WaitSync({&alice}, [&] { return (sref = aliceMedia.RefForPath(sample.string(), pending)).has_value(); }));
+  if (!sref) return;
+  const std::string fxState = "<TRACK\nNAME A\n<FXCHAIN\n<VST \"VST3: Thing (Someone)\" Thing.vst3 0 \"\" 1{ABC} \"\"\nAAAA\n>\nFXID {F1}\n>\n>\n";
+  const std::string state = fxfiles::Attach(fxState, fxfiles::Format({{"{F1}", sref->hash, "kick.wav", sample.string()}}));
+  alice.project.tracks = {{kA, 0, state}};
+
+  alice.client.Connect({url.ws, session, "Alice", "pw", "", /*create=*/true});
+  EXPECT(WaitSync({&alice}, [&] { return alice.Settled() && alice.engine.Seq() >= 5; }));
+  bob.client.Connect({url.ws, session, "Bob", "pw"});
+  // Bob gets the track and the sample (plugin data folder), and sees the plug-in as missing.
+  const fs::path bobSample = tmp / "bob" / "plugin data" / sref->hash / "kick.wav";
+  EXPECT(WaitSync({&alice, &bob}, [&] {
+    return bob.Settled() && bob.project.State(kA) == state && fs::exists(bobSample) && !bobPlugins.Missing().empty();
+  }, 20));
+  EXPECT(ReadFile(bobSample) == kick);
+  EXPECT(bobMedia.PluginDataPath(*sref) == bobSample.string());
+  const auto missing = bobPlugins.Missing();
+  EXPECT(missing.size() == 1 && missing[0].owners.size() == 1);
+  if (missing.size() != 1 || missing[0].owners.size() != 1) return;
+  EXPECT(missing[0].owners[0].userId == alice.client.UserId());
+  EXPECT(missing[0].owners[0].entry.version == "2.0.1");
+
+  // Bob asks, Alice sends, Bob installs.
+  const std::string id = bobPlugins.Request(missing[0].fx, alice.client.UserId());
+  EXPECT(!id.empty());
+  EXPECT(WaitSync({&alice, &bob}, [&] {
+    const Transfer* t = alicePlugins.FindTransfer(id);
+    return t && t->state == TransferState::Asked;
+  }));
+  alicePlugins.Send(id, {});
+  EXPECT(WaitSync({&alice, &bob}, [&] {
+    const Transfer* t = bobPlugins.FindTransfer(id);
+    return t && t->state == TransferState::Offered;
+  }, 20));
+  bobPlugins.Accept(id);
+  EXPECT(WaitSync({&alice, &bob}, [&] {
+    const Transfer* a = alicePlugins.FindTransfer(id);
+    const Transfer* b = bobPlugins.FindTransfer(id);
+    return a && b && b->state == TransferState::Installed && a->state == TransferState::Received;
+  }, 20));
+  if (const Transfer* b = bobPlugins.FindTransfer(id); b && b->state == TransferState::Failed)
+    std::fprintf(stderr, "plugin transfer failed: %s\n", b->message.c_str());
+  EXPECT(ReadFile(tmp / "bob" / "VST3" / "Thing.vst3" / "Contents" / "x86_64-win" / "Thing.vst3") == binary);
+  EXPECT(bobHost.rescans == 1);
+  // The package is gone on the server once Bob has it.
+  {
+    const Transfer* b = bobPlugins.FindTransfer(id);
+    ix::HttpClient http(false);
+    auto args = http.createRequest(url.http + "/packages/" + (b ? b->package.hash : ""), ix::HttpClient::kHead);
+    args->extraHeaders["Authorization"] = "Bearer " + bob.client.Token();
+    auto r = http.head(url.http + "/packages/" + (b ? b->package.hash : ""), args);
+    EXPECT(r && r->statusCode == 404);
+  }
+
+  bob.client.Disconnect();
+  alice.client.Disconnect();
+  fs::remove_all(tmp);
+  std::printf("plugin scenario done\n");
+}
+
 }  // namespace
 
 int main() {
@@ -457,6 +609,7 @@ int main() {
   SyncScenario(*url, session + "-sync");
   MediaScenario(*url, session + "-media");
   HistoryScenario(*url, session + "-history");
+  PluginScenario(*url, session + "-plugins");
 
   std::printf("%s\n", g_failures == 0 ? "net test passed" : "net test FAILED");
   return g_failures == 0 ? 0 : 1;

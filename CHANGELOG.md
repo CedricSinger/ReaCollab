@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### M7 – Plugins
+- Plugin manifests: each client lists the plug-ins REAPER has installed (`EnumInstalledFX`, with versions read from bundles where possible) and sends them on connect and after a rescan (`plugin.manifest`; the server keeps them in memory and includes them in `welcome`).
+- **ReaCollab: Show plugins** window: plug-ins the project uses that are missing here, who has them (online, compatible), version differences; requests and offers.
+- Transfer on request only: `plugin.request` → the owner sees the files and may add extras → `plugin.offer` with a package uploaded to the server's separate package store (`/packages/{hash}`) → the requester installs → `plugin.received` deletes the package (also deleted on `plugin.decline` or after `REACOLLAB_PLUGIN_TTL`). Platform and architecture must match (JSFX run anywhere). One-time disclaimer, size limit (default 2 GiB).
+- Packages are ZIP files (WDL zlib) keeping Unix modes and symlinks; installing refuses unsafe paths and links, never replaces anything (identical JSFX are skipped), goes through a temporary folder, then starts REAPER's scan for new plug-ins and rebuilds the manifest. Install folders per format are settings with per-user defaults.
+- Plugin data files: per FX, files the plug-in loads (samples, impulse responses) can be shared (**Find files** searches the plug-in's state for existing paths). They travel with the track (`RCFXFILES` line in the normalized state, `P_EXT:reacollab_fxfiles` in REAPER) and through the media pipeline into the receiver's plugin data folder; the receiver's plug-in is pointed at its copy through `vst_chunk`/`clap_chunk` (UTF-8, UTF-16LE, escaped JSON/XML text, JUCE binary XML) or ReaSamplOmatic5000's `FILEx`, and a notice tells when that did not work.
+- `ReaCollab_GetStatus` reports `plugins` (manifest size, missing plug-ins with owners, transfers).
+- Tests: plugin parsing, matching and compatibility, base64, data-file registrations and path rewriting (text, UTF-16, JUCE, binary), the transfer state machine with a fake host (`reacollab_tests`); ZIP round trips, packing, installing, unsafe packages, size limit, JSFX imports, worker thread (`reacollab_files_test`, new); server plugin handshake, request expiry, package store; the network test transfers a VST3 bundle and a registered sample between two clients over the real server.
+- Not yet verified in REAPER itself (see the list in ARCHITECTURE.md §12.4).
+
 ### M6 – History & collab undo/redo
 - Shared history: transactions carry a label (REAPER's undo description at the time of the change) that the server stores; `history.request` pages through the log (newest first, 200 per page) and `state.request` returns the state of every object after a given seq. The client keeps a mirror of the loaded history, fed by its own acks, broadcasts and catch-up transactions.
 - Undo steps: consecutive changes of one person with the same label and the same objects within 3 s form one step (e.g. a fader drag). Each person has their own undo and redo stack, derived from the history, so they are the same on every machine and after a restart.

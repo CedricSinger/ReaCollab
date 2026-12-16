@@ -60,6 +60,44 @@ struct Hello {
   std::string createPassword;
 };
 
+// One installed plugin (ARCHITECTURE.md §12.1).
+struct PluginEntry {
+  std::string format;  // VST, VST3, CLAP, AU, JS, LV2, DX
+  std::string name;    // without the "VST3: " prefix
+  std::string ident;   // REAPER's identifier (EnumInstalledFX)
+  std::string file;    // file or bundle name
+  std::string version;
+  bool instrument = false;
+  bool operator==(const PluginEntry&) const = default;
+};
+
+struct UserManifest {
+  std::string userId;
+  std::string platform;  // windows, macos, linux
+  std::string arch;      // x86_64, arm64, x86
+  std::vector<PluginEntry> plugins;
+};
+
+// An uploaded plugin package (PUT /packages/{hash}).
+struct PluginPackage {
+  std::string hash;
+  uint64_t size = 0;
+  std::string format;
+  std::string name;
+  std::string version;
+  std::string platform;
+  std::string arch;
+};
+
+// plugin.request / plugin.offer / plugin.decline / plugin.received as received.
+struct PluginMessage {
+  std::string requestId;
+  std::string from;
+  PluginEntry plugin;     // request
+  PluginPackage package;  // offer
+  std::string reason;     // decline
+};
+
 struct Welcome {
   std::string session;
   std::string userId;
@@ -68,6 +106,7 @@ struct Welcome {
   std::vector<User> users;
   std::vector<LockInfo> locks;
   std::string serverVersion;
+  std::vector<UserManifest> manifests;
 };
 
 struct LockResult {
@@ -168,6 +207,12 @@ std::string MakeOpSubmit(const std::string& id, const std::string& txId, const s
 std::string MakeSyncSince(const std::string& id, int64_t lastSeq);
 std::string MakeHistoryRequest(const std::string& id, int64_t beforeSeq, int limit);  // beforeSeq 0: newest
 std::string MakeStateRequest(const std::string& id, int64_t seq);
+std::string MakePluginManifest(const std::string& id, const UserManifest& m);
+std::string MakePluginRequest(const std::string& id, const std::string& requestId, const std::string& to,
+                              const PluginEntry& plugin);
+std::string MakePluginOffer(const std::string& id, const std::string& requestId, const PluginPackage& p);
+std::string MakePluginDecline(const std::string& id, const std::string& requestId, const std::string& reason);
+std::string MakePluginReceived(const std::string& id, const std::string& requestId);
 
 // Deserializers (throw nlohmann::json::exception on malformed input).
 Welcome ParseWelcome(const json& j);
@@ -183,6 +228,8 @@ Snapshot ParseSnapshot(const json& j);
 SyncOps ParseSyncOps(const json& j);
 HistoryPage ParseHistoryResult(const json& j);
 Snapshot ParseStateResult(const json& j);  // same shape as a snapshot
+UserManifest ParsePluginManifest(const json& j);
+PluginMessage ParsePluginMessage(const json& j);
 
 // Shortens a label to kMaxLabel bytes without cutting a UTF-8 sequence.
 std::string TruncateLabel(std::string label);

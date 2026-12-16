@@ -66,7 +66,7 @@ class SessionListener {
   virtual void OnConnectionLost() {}  // reconnecting; session state is kept
   virtual void OnSessionEnded() {}    // Disconnect() or Connect() to something else
   // op.ack, op.reject, op.broadcast, sync.ops, sync.snapshot, history.result, state.result,
-  // and error responses.
+  // plugin.* and error responses.
   virtual void OnSessionMessage(const proto::Incoming& in) { (void)in; }
   virtual void OnLocksChanged() {}  // lock.result or lock.changed processed
 };
@@ -103,7 +103,9 @@ class SessionClient {
   void SetSelectedTracks(const std::vector<std::string>& guids);
   void SetPresence(const proto::Presence& p);
 
-  void SetListener(SessionListener* l) { listener_ = l; }
+  // Replaces all listeners by `l`; AddListener adds one (called in the order added).
+  void SetListener(SessionListener* l) { listeners_ = {l}; }
+  void AddListener(SessionListener* l) { listeners_.push_back(l); }
 
   // For the sync engine.
   // Requests locks; quiet: no "locked by" notice for denials; atomic: all or none.
@@ -135,6 +137,8 @@ class SessionClient {
   bool IsLockPending(const proto::ObjectRef& o) const;
   std::vector<proto::LockInfo> Locks() const;
   const std::deque<Notice>& Notices() const { return notices_; }
+  // Plugin manifests of the other users (and ours as the server has it), by user id.
+  const std::map<std::string, proto::UserManifest>& Manifests() const { return manifests_; }
 
  private:
   void Send(const std::string& text);
@@ -153,7 +157,7 @@ class SessionClient {
 
   Transport& transport_;
   Clock clock_;
-  SessionListener* listener_ = nullptr;
+  std::vector<SessionListener*> listeners_;
   Timing timing_;
 
   ConnectParams params_;
@@ -175,6 +179,7 @@ class SessionClient {
   std::string serverVersion_;
   int64_t seq_ = 0;
   std::vector<proto::User> users_;
+  std::map<std::string, proto::UserManifest> manifests_;
 
   std::map<std::string, proto::LockInfo> locks_;               // by object key
   std::map<std::string, std::vector<proto::ObjectRef>> pendingRequests_;  // request id -> objects

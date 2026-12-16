@@ -15,6 +15,7 @@
 #define REAPERAPI_WANT_DeleteProjectMarkerByIndex
 #define REAPERAPI_WANT_DeleteTempoTimeSigMarker
 #define REAPERAPI_WANT_DeleteTrack
+#define REAPERAPI_WANT_EnumInstalledFX
 #define REAPERAPI_WANT_EnumProjectMarkers3
 #define REAPERAPI_WANT_EnumProjects
 #define REAPERAPI_WANT_GetAppVersion
@@ -34,10 +35,13 @@
 #define REAPERAPI_WANT_GetTrackGUID
 #define REAPERAPI_WANT_GetTrackName
 #define REAPERAPI_WANT_GetTrackStateChunk
+#define REAPERAPI_WANT_GetUserFileNameForRead
 #define REAPERAPI_WANT_InsertTrackAtIndex
 #define REAPERAPI_WANT_IsTrackSelected
+#define REAPERAPI_WANT_Main_OnCommand
 #define REAPERAPI_WANT_PreventUIRefresh
 #define REAPERAPI_WANT_ReorderSelectedTracks
+#define REAPERAPI_WANT_SectionFromUniqueID
 #define REAPERAPI_WANT_SetCurrentBPM
 #define REAPERAPI_WANT_SetExtState
 #define REAPERAPI_WANT_SetMediaTrackInfo_Value
@@ -46,13 +50,21 @@
 #define REAPERAPI_WANT_SetTrackStateChunk
 #define REAPERAPI_WANT_ShowConsoleMsg
 #define REAPERAPI_WANT_ShowMessageBox
+#define REAPERAPI_WANT_TrackFX_GetCount
+#define REAPERAPI_WANT_TrackFX_GetFXGUID
+#define REAPERAPI_WANT_TrackFX_GetFXName
+#define REAPERAPI_WANT_TrackFX_GetNamedConfigParm
+#define REAPERAPI_WANT_TrackFX_GetRecCount
+#define REAPERAPI_WANT_TrackFX_SetNamedConfigParm
 #define REAPERAPI_WANT_TrackList_AdjustWindows
 #define REAPERAPI_WANT_Undo_CanUndo2
 #define REAPERAPI_WANT_Undo_DoRedo2
 #define REAPERAPI_WANT_Undo_DoUndo2
 #define REAPERAPI_WANT_UpdateArrange
 #define REAPERAPI_WANT_UpdateTimeline
+#define REAPERAPI_WANT_get_config_var_string
 #define REAPERAPI_WANT_guidToString
+#define REAPERAPI_WANT_kbd_enumerateActions
 #define REAPERAPI_WANT_plugin_register
 #define REAPERAPI_WANT_realloc_cmd_ptr
 

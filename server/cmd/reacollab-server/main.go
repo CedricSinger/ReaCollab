@@ -71,19 +71,27 @@ func run(ctx context.Context, args []string, getenv func(string) string, ready f
 		return fmt.Errorf("open blob store: %w", err)
 	}
 
+	packages, err := blob.New(filepath.Join(cfg.DataDir, "packages"), cfg.MaxBlobSize)
+	if err != nil {
+		return fmt.Errorf("open package store: %w", err)
+	}
+
 	tokens := auth.NewTokens(tokenTTL, nil)
 	manager := session.NewManager(store, blobs, tokens, logger, session.Options{
 		CreatePassword: cfg.CreatePassword,
+		PluginTTL:      cfg.PluginTTL,
+		Packages:       packages,
 		ServerVersion:  version,
 	})
 
 	srv := &http.Server{
 		Addr: cfg.Listen,
 		Handler: httpapi.NewHandler(httpapi.Options{
-			Version: version,
-			Logger:  logger,
-			WS:      &ws.Handler{Manager: manager, Logger: logger},
-			Blobs:   &blob.Handler{Store: blobs, Auth: tokens, Logger: logger},
+			Version:  version,
+			Logger:   logger,
+			WS:       &ws.Handler{Manager: manager, Logger: logger},
+			Blobs:    &blob.Handler{Store: blobs, Auth: tokens, Logger: logger},
+			Packages: &blob.Handler{Store: packages, Auth: tokens, Logger: logger, Prefix: "/packages"},
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
@@ -97,6 +105,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, ready f
 
 	go manager.Run(ctx)
 	go cleanPartialUploads(ctx, blobs, logger)
+	go cleanPackages(ctx, packages, cfg.PluginTTL, logger)
 
 	errCh := make(chan error, 1)
 	creation := "open to anyone who can reach the server"
@@ -170,6 +179,23 @@ func cleanPartialUploads(ctx context.Context, blobs *blob.Store, logger *slog.Lo
 	for {
 		if n := blobs.CleanPartials(partialUploadTTL); n > 0 {
 			logger.Info("removed unfinished uploads", "count", n)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// cleanPackages deletes plugin packages that were not picked up within ttl
+// (also those left over from before a restart).
+func cleanPackages(ctx context.Context, packages *blob.Store, ttl time.Duration, logger *slog.Logger) {
+	t := time.NewTicker(10 * time.Minute)
+	defer t.Stop()
+	for {
+		if n := packages.RemoveOlderThan(ttl); n > 0 {
+			logger.Info("removed expired plugin packages", "count", n)
 		}
 		select {
 		case <-ctx.Done():

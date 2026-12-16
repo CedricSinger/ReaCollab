@@ -19,6 +19,8 @@ type Options struct {
 	Logger  *slog.Logger
 	WS      http.Handler                          // serves GET /ws (optional)
 	Blobs   interface{ Register(*http.ServeMux) } // registers /blobs routes (optional)
+	// Packages registers /packages routes (plugin packages, optional).
+	Packages interface{ Register(*http.ServeMux) }
 }
 
 // NewHandler returns the root HTTP handler.
@@ -33,6 +35,9 @@ func NewHandler(opts Options) http.Handler {
 	}
 	if opts.Blobs != nil {
 		opts.Blobs.Register(mux)
+	}
+	if opts.Packages != nil {
+		opts.Packages.Register(mux)
 	}
 	return logRequests(opts.Logger, mux)
 }

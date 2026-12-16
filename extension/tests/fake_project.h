@@ -83,6 +83,13 @@ struct FakeProject : reacollab::Project {
   std::string undoLabel;
   std::string UndoLabel() override { return undoLabel; }
 
+  std::vector<std::pair<reacollab::proto::ObjectRef, std::string>> warnings;  // reported by the next Apply
+  std::vector<std::pair<reacollab::proto::ObjectRef, std::string>> TakeWarnings() override {
+    auto w = std::move(warnings);
+    warnings.clear();
+    return w;
+  }
+
   // User actions.
   std::vector<Track>::iterator Find(const std::string& guid) {
     return std::find_if(tracks.begin(), tracks.end(), [&](const Track& t) { return t.guid == guid; });

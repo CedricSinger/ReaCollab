@@ -251,3 +251,15 @@ TEST_CASE("chunk: media paths become references and back") {
   const chunk::PathToRef fromDownload = [](const std::string& p) { return reacollab::media::RefFromDownloadPath(p); };
   CHECK(chunk::Normalize(local, chunk::Kind::Track, {}, fromDownload) == state);
 }
+
+TEST_CASE("chunk: plugin file registrations travel as RCFXFILES, not in the EXT block") {
+  const std::string raw =
+      "<TRACK\nNAME A\n<EXT\nreacollab_fxfiles v1;x\nother_ext 1\n>\n<FXCHAIN\nSHOW 0\n>\n>\n";
+  const std::string norm = chunk::Normalize(raw, chunk::Kind::Track, {});
+  CHECK(norm.find("reacollab_fxfiles") == std::string::npos);
+  CHECK(norm.find("other_ext 1") != std::string::npos);
+  const std::string withLine = norm.substr(0, norm.size() - 2) + "RCFXFILES v1;abc\n>\n";
+  const std::string back = chunk::Denormalize(withLine, chunk::Kind::Track, raw, {});
+  CHECK(back.find("RCFXFILES") == std::string::npos);
+  CHECK(back.find("NAME A") != std::string::npos);
+}

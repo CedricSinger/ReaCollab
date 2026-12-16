@@ -41,10 +41,14 @@ The network test (`reacollab_net_test`) is skipped unless a server is running an
 7. **Undo:** in a session, use **ReaCollab: Undo** and **ReaCollab: Redo** instead of REAPER's undo. Bind them to Ctrl+Z / Ctrl+Shift+Z (Cmd on macOS) in the Actions list. They undo only your own changes, for everyone; if someone changed the same track since, the undo is refused with a notice that says who. Outside of a session they are REAPER's normal undo/redo. REAPER's own undo still works, but in a session its result is treated as a new change.
 8. **History:** **ReaCollab: Show history** (or **History** in the session window) lists every change of the session: when, who, what and which tracks. **Restore** puts the whole project back to the state right after an entry; every changed track must be free for that, and the restore can itself be undone.
 
+9. **Plugins:** **ReaCollab: Show plugins** (or **Plugins** in the session window) lists the plug-ins the project uses that are not installed on your machine, and who has them. **Ask** sends that person a request; they see the plug-in's files, can add presets or data files, and choose **Send** or **Decline**. You then get **Install** / **Discard**. Installed plug-ins go to the per-user plug-in folders (changeable under **Folders and limits**, JSFX into REAPER's `Effects` folder); nothing that exists is replaced, and ReaCollab starts REAPER's scan for new plug-ins. Only plug-ins for your operating system and processor can be requested. Only pass on plug-ins whose license allows it (free and open-source ones): ReaCollab does not check licenses, and a plug-in is a program that runs with your rights. You are asked to confirm this once.
+10. **Plugin files:** samplers and convolution reverbs load files by path. In the plugins window, under **Plugin files**, select the track, open the FX and **Share** the file (**Find files** lists the paths in the plug-in's state; **Add a file…** picks any file). The file is sent with the track; the others get it in their **plugin data folder** (default `plugin-data` in the media folder) and their plug-in is pointed there, also on another operating system. This works for ReaSamplOmatic5000 and for VST, VST3 and CLAP plug-ins that store the path as text (or as JUCE XML); if a plug-in does not accept the new path, a notice says so.
+
 Server, session, name and media folder are remembered; the password is not.
 
 Current limitations:
-- File paths inside plugins (e.g. a sampler's sample) and the media of subprojects are not transferred.
+- File paths inside plugins are only transferred for registered files (see 10); the media of subprojects is not transferred.
+- Plug-ins whose files are needed are not transferred automatically, and plug-ins you do not have play nothing (remote rendering is planned).
 - The project's base time signature (Project Settings) is not synced; tempo/time signature markers are.
 
 ### Script API
@@ -55,7 +59,7 @@ The extension registers ReaScript functions (Lua, EEL, Python):
 |---|---|
 | `ReaCollab_Connect(server, session, userName, password, create)` | `""` on success, otherwise an error message |
 | `ReaCollab_Disconnect()` | nothing |
-| `ReaCollab_GetStatus()` | `connected` (bool), status JSON (state, session, seq, users, locks, notices, `sync`: phase, status, pending changes, whether changes are held back, defer mode; `media`: folder, transfers, progress; `history`: loaded entries, what Undo/Redo would revert, a running undo/redo/restore) |
+| `ReaCollab_GetStatus()` | `connected` (bool), status JSON (state, session, seq, users, locks, notices, `sync`: phase, status, pending changes, whether changes are held back, defer mode; `media`: folder, transfers, progress; `history`: loaded entries, what Undo/Redo would revert, a running undo/redo/restore; `plugins`: number of installed plug-ins, missing plug-ins with their owners, transfers) |
 
 ### Server
 
@@ -86,7 +90,7 @@ Configuration (flags override environment variables):
 | `REACOLLAB_LOG_LEVEL` | `-log-level` | `info` |
 | `REACOLLAB_CREATE_PASSWORD` | (env only) | unset: anyone who reaches the server may create sessions |
 
-The server stores everything in the data directory: `reacollab.db` (SQLite: sessions, users, operation log, current state) and `blobs/` (track states, media). The WebSocket protocol is documented in [docs/protocol.md](docs/protocol.md).
+The server stores everything in the data directory: `reacollab.db` (SQLite: sessions, users, operation log, current state), `blobs/` (track states, media) and `packages/` (plugin packages on their way from one user to another; deleted once installed, or after `REACOLLAB_PLUGIN_TTL`). The WebSocket protocol is documented in [docs/protocol.md](docs/protocol.md).
 
 ## License
 
