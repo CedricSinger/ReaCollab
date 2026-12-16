@@ -392,3 +392,250 @@ TEST_CASE("sync: states that are not valid UTF-8 are uploaded, not sent inline")
   CHECK(!sub["ops"][0].contains("after_state"));
   CHECK(sub["ops"][0]["after_hash"] == Sha256Hex(latin1));
 }
+
+// ---------------------------------------------------------------------------
+// Playback deferral (M4)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+void LockChanged(Fixture& f, const json& object, const std::string& holder) {
+  f.Server({{"type", "lock.changed"}, {"v", 1}, {"changes", json::array({{{"object", object}, {"holder", holder}}})}});
+}
+void LockChanged(Fixture& f, const std::string& guid, const std::string& holder) {
+  LockChanged(f, TrackRef(guid), holder);
+}
+
+// A broadcast whose state has to be downloaded (no inline after_state).
+void BroadcastByHash(Fixture& f, int64_t seq, const std::string& guid, const std::string& before,
+                     const std::string& state) {
+  json op{{"op_id", "op" + std::to_string(seq)}, {"seq", seq}, {"kind", "edit"}, {"object_type", "track"},
+          {"object_id", guid}, {"before_hash", Sha256Hex(before)}, {"after_hash", Sha256Hex(state)}};
+  f.Server({{"type", "op.broadcast"}, {"v", 1}, {"tx_id", "tx" + std::to_string(seq)}, {"author", "other"},
+            {"ops", json::array({op})}});
+}
+
+bool Told(Fixture& f, const std::string& part) {
+  for (const auto& n : f.client.Notices())
+    if (n.text.find(part) != std::string::npos) return true;
+  return false;
+}
+
+}  // namespace
+
+TEST_CASE("defer: remote changes during playback are applied after stop, merged and in order") {
+  Fixture f;
+  f.PublishedHost();
+  LockChanged(f, kB, "other");
+  LockChanged(f, Ref("markers", "markers"), "other");  // our publishing TTL lock expired
+  f.engine.SetTransport(true, false);
+  const int applies = f.project.applies;
+  f.Broadcast(7, "track", kB, "edit", "TRACK B v1\n", "TRACK B v2\n");
+  f.Tick();
+  f.Broadcast(8, "track", kB, "edit", "TRACK B v2\n", "TRACK B v3\n");
+  f.Broadcast(9, "markers", "markers", "edit", "MARKERS 1\n", "MARKERS 1\nM 1 2 0 0 intro\n");
+  f.Tick();
+  f.Tick();
+  CHECK(f.engine.Deferring());
+  CHECK(f.project.applies == applies);
+  CHECK(f.project.State(kB) == "TRACK B v1\n");
+  CHECK(f.engine.PendingIncoming() == 1);  // merged
+  CHECK(f.engine.PendingChanges() == 2);   // track B, markers
+  CHECK(f.engine.StatusText() == "2 changes wait for playback to stop");
+  CHECK(f.engine.Seq() == 6);
+
+  f.engine.SetTransport(false, false);  // stop
+  f.Tick();
+  CHECK(!f.engine.Deferring());
+  CHECK(f.project.applies == applies + 1);  // one block
+  CHECK(f.project.State(kB) == "TRACK B v3\n");
+  CHECK(f.project.globals["markers"] == "MARKERS 1\nM 1 2 0 0 intro\n");
+  CHECK(f.engine.Seq() == 9);
+  CHECK(f.engine.PendingChanges() == 0);
+  CHECK(f.engine.StatusText() == "In sync");
+  f.Tick();
+  f.Tick();
+  CHECK(f.t.Take("lock.request").empty());
+  CHECK(f.t.Take("op.submit").empty());
+}
+
+TEST_CASE("defer: states are downloaded during playback, replaced ones not at all") {
+  Fixture f;
+  f.PublishedHost();
+  LockChanged(f, kB, "other");
+  f.engine.SetTransport(false, true);  // recording
+  BroadcastByHash(f, 7, kB, "TRACK B v1\n", "TRACK B v2\n");
+  BroadcastByHash(f, 8, kB, "TRACK B v2\n", "TRACK B v3\n");
+  f.Tick();
+  CHECK(f.blobs.fetches.size() == 1);  // v2 was replaced before it was fetched
+  CHECK(f.blobs.fetches.size() == 1 && f.blobs.fetches[0] == Sha256Hex("TRACK B v3\n"));
+  f.engine.OnBlobFetched(Sha256Hex("TRACK B v3\n"), std::string("TRACK B v3\n"));
+  f.Tick();
+  CHECK(f.project.State(kB) == "TRACK B v1\n");
+  f.engine.SetTransport(false, false);
+  f.Tick();
+  CHECK(f.project.State(kB) == "TRACK B v3\n");
+  CHECK(f.engine.Seq() == 8);
+}
+
+TEST_CASE("defer: local edits are still sent during playback") {
+  Fixture f;
+  f.PublishedHost();
+  LockChanged(f, kB, "other");
+  f.engine.SetTransport(true, false);
+  f.Broadcast(7, "track", kB, "edit", "TRACK B v1\n", "TRACK B remote\n");
+  f.project.Edit(kA, "TRACK A mine\n");
+  f.Tick();
+  f.Tick();
+  auto sub = f.AckSubmit(8);
+  CHECK(sub["ops"].size() == 1);
+  CHECK(f.OpFor(sub, "track", kA)["before_hash"] == Sha256Hex("TRACK A v1\n"));
+  CHECK(f.project.State(kB) == "TRACK B v1\n");  // still held back
+  CHECK(f.engine.Seq() == 6);                     // 7 is not applied yet
+  f.engine.SetTransport(false, false);
+  f.Tick();
+  CHECK(f.project.State(kB) == "TRACK B remote\n");
+  CHECK(f.project.State(kA) == "TRACK A mine\n");
+  CHECK(f.engine.Seq() == 8);
+  f.Tick();
+  f.Tick();
+  CHECK(f.t.Take("op.submit").empty());
+}
+
+TEST_CASE("defer: modes") {
+  {
+    Fixture f;
+    f.PublishedHost();
+    LockChanged(f, kB, "other");
+    f.engine.SetDeferMode(SyncEngine::DeferMode::RecordingOnly);
+    f.engine.SetTransport(true, false);  // playing: applied right away
+    f.Broadcast(7, "track", kB, "edit", "TRACK B v1\n", "TRACK B v2\n");
+    f.Tick();
+    CHECK(f.project.State(kB) == "TRACK B v2\n");
+    f.engine.SetTransport(true, true);  // recording: held back
+    f.Broadcast(8, "track", kB, "edit", "TRACK B v2\n", "TRACK B v3\n");
+    f.Tick();
+    CHECK(f.project.State(kB) == "TRACK B v2\n");
+    f.engine.SetTransport(false, false);
+    f.Tick();
+    CHECK(f.project.State(kB) == "TRACK B v3\n");
+  }
+  {
+    Fixture f;
+    f.PublishedHost();
+    LockChanged(f, kB, "other");
+    f.engine.SetDeferMode(SyncEngine::DeferMode::Never);
+    f.engine.SetTransport(true, true);
+    f.Broadcast(7, "track", kB, "edit", "TRACK B v1\n", "TRACK B v2\n");
+    f.Tick();
+    CHECK(f.project.State(kB) == "TRACK B v2\n");
+  }
+  CHECK(reacollab::ParseDeferMode("recording_only") == SyncEngine::DeferMode::RecordingOnly);
+  CHECK(!reacollab::ParseDeferMode("sometimes"));
+  CHECK(std::string(reacollab::ToString(SyncEngine::DeferMode::Always)) == "always");
+}
+
+TEST_CASE("defer: a track we take over gets its held-back changes right away") {
+  Fixture f;
+  f.PublishedHost();
+  LockChanged(f, kB, "other");
+  f.engine.SetTransport(true, false);
+  f.Broadcast(7, "track", kB, "edit", "TRACK B v1\n", "TRACK B theirs\n");
+  f.Tick();
+  CHECK(f.project.State(kB) == "TRACK B v1\n");
+  LockChanged(f, kB, "");    // they release it
+  f.Tick();
+  CHECK(f.project.State(kB) == "TRACK B v1\n");  // nobody holds it: still waits
+  LockChanged(f, kB, "me");  // we take it (e.g. selected it)
+  f.Tick();
+  CHECK(f.project.State(kB) == "TRACK B theirs\n");  // before we edit it
+  CHECK(f.engine.Seq() == 7);
+  f.project.Edit(kB, "TRACK B mine\n");
+  f.Tick();
+  f.Tick();
+  auto sub = f.AckSubmit(8);
+  CHECK(f.OpFor(sub, "track", kB)["before_hash"] == Sha256Hex("TRACK B theirs\n"));
+}
+
+TEST_CASE("defer: editing an object changed by someone else during playback takes their version") {
+  Fixture f;
+  f.PublishedHost();
+  LockChanged(f, kB, "other");
+  LockChanged(f, Ref("markers", "markers"), "other");
+  f.engine.SetTransport(true, false);
+  f.Broadcast(7, "track", kB, "edit", "TRACK B v1\n", "TRACK B theirs\n");
+  f.Broadcast(8, "markers", "markers", "edit", "MARKERS 1\n", "MARKERS 1\nM 1 4 0 0 verse\n");
+  f.Tick();
+  LockChanged(f, kB, "");
+  f.project.Edit(kB, "TRACK B mine, based on v1\n");
+  f.Tick();
+  f.Tick();
+  CHECK(Told(f, "while you were playing"));
+  f.Tick();
+  CHECK(f.project.State(kB) == "TRACK B theirs\n");
+  CHECK(f.project.globals["markers"] == "MARKERS 1\nM 1 4 0 0 verse\n");  // everything held back
+  CHECK(f.engine.Seq() == 8);
+  f.Tick();
+  f.Tick();
+  CHECK(f.t.Take("lock.request").empty());
+  CHECK(f.t.Take("op.submit").empty());
+}
+
+TEST_CASE("defer: joining is not held back") {
+  Fixture f;
+  f.engine.SetTransport(true, false);
+  const std::string tl = reacollab::state::FormatTrackList({{kC, 0}});
+  auto req = f.Connect("me", false);
+  f.Snapshot(req, 2, json::array({
+                         {{"object", Ref("tracklist", "tracklist")}, {"hash", Sha256Hex(tl)}, {"seq", 1}},
+                         {{"object", TrackRef(kC)}, {"hash", Sha256Hex("TRACK C\n")}, {"seq", 2}},
+                     }));
+  f.Tick();
+  f.engine.OnBlobFetched(Sha256Hex(tl), tl);
+  f.engine.OnBlobFetched(Sha256Hex("TRACK C\n"), std::string("TRACK C\n"));
+  f.Tick();
+  CHECK(f.engine.GetPhase() == SyncEngine::Phase::Ready);
+  CHECK(f.project.tracks.size() == 1);
+  CHECK(f.project.State(kC) == "TRACK C\n");
+}
+
+// Regression (M3): an ack arriving right after another user's broadcast with a lower seq
+// moved seq past it, so the broadcast was skipped as "already applied".
+TEST_CASE("sync: a broadcast before our ack is still applied") {
+  Fixture f;
+  f.PublishedHost();
+  LockChanged(f, kB, "other");
+  f.project.Edit(kA, "TRACK A mine\n");
+  f.Tick();
+  f.Tick();
+  auto subs = f.t.Take("op.submit");
+  CHECK(subs.size() == 1);
+  BroadcastByHash(f, 7, kB, "TRACK B v1\n", "TRACK B theirs\n");
+  f.Server({{"type", "op.ack"}, {"id", subs.at(0)["id"]}, {"v", 1}, {"tx_id", subs.at(0)["tx_id"]},
+            {"seqs", json::array({8})}});
+  f.Tick();
+  CHECK(f.engine.Seq() == 6);
+  f.engine.OnBlobFetched(Sha256Hex("TRACK B theirs\n"), std::string("TRACK B theirs\n"));
+  f.Tick();
+  CHECK(f.project.State(kB) == "TRACK B theirs\n");
+  CHECK(f.project.State(kA) == "TRACK A mine\n");
+  CHECK(f.engine.Seq() == 8);
+}
+
+TEST_CASE("sync: a track added here while a remote track list is applied is still sent") {
+  Fixture f;
+  f.PublishedHost();
+  const std::string tl = reacollab::state::FormatTrackList({{kB, 0}, {kA, 0}});  // reordered remotely
+  f.project.AddTrack(kC, "TRACK C new\n");
+  f.Broadcast(7, "tracklist", "tracklist", "edit", reacollab::state::FormatTrackList({{kA, 0}, {kB, 0}}), tl);
+  f.Tick();  // remote list applied; C stays after the listed tracks
+  CHECK(f.project.tracks.size() == 3);
+  f.Tick();
+  f.Tick();
+  f.GrantLocks();
+  f.Tick();
+  auto sub = f.AckSubmit(8);
+  CHECK(f.OpFor(sub, "track", kC)["kind"] == "create");
+  CHECK(f.OpFor(sub, "tracklist", "tracklist")["kind"] == "edit");
+  CHECK(f.OpFor(sub, "tracklist", "tracklist")["before_hash"] == Sha256Hex(tl));
+}

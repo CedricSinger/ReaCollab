@@ -131,7 +131,8 @@ if(WIN32)
     WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 else()
   # On macOS/Linux SWELL (Win32 emulation) is provided by REAPER itself.
-  target_compile_definitions(reaper_reacollab PRIVATE SWELL_PROVIDED_BY_APP)
+  # NOMINMAX keeps swell-types.h from defining min/max macros (they break std::min/std::max).
+  target_compile_definitions(reaper_reacollab PRIVATE SWELL_PROVIDED_BY_APP NOMINMAX)
   if(APPLE)
     target_sources(reaper_reacollab PRIVATE ${WDL_DIR}/swell/swell-modstub.mm)
     set_target_properties(reaper_reacollab PROPERTIES SUFFIX ".dylib")

@@ -1,5 +1,6 @@
 #include "plugin/script_api.h"
 
+#include <algorithm>
 #include <cstring>
 #include <string>
 

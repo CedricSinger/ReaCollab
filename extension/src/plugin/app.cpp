@@ -58,6 +58,7 @@ void Settings::Load() {
   session = ExtState("session");
   userName = ExtState("user_name");
   create = ExtState("create") == "1";
+  deferMode = ParseDeferMode(ExtState("defer_mode")).value_or(SyncEngine::DeferMode::Always);
   if (server.empty()) server = "localhost:8740";
 }
 
@@ -85,6 +86,7 @@ bool App::Create(reaper_plugin_info_t* rec) {
   g_app = std::make_unique<App>();
   g_app->GetFunc = rec->GetFunc;
   g_app->settings_.Load();
+  g_app->engine_.SetDeferMode(g_app->settings_.deferMode);
   g_app->window_ = std::make_unique<ui::SessionWindow>(*g_app);
   if (!g_app->Register(rec)) {
     Destroy();
@@ -153,6 +155,8 @@ void App::Tick() {
   }
   blobs_.Poll(engine_);
   SyncProjectState(now);
+  const int play = GetPlayState();  // &1 playing, &2 paused, &4 recording
+  engine_.SetTransport((play & 1) && !(play & 2), (play & 4) != 0);
   client_.Tick();
   engine_.Tick();
   window_->Frame();
@@ -200,6 +204,12 @@ std::string App::Connect(const Settings& s) {
 
 void App::Disconnect() { client_.Disconnect(); }
 
+void App::SetDeferMode(SyncEngine::DeferMode m) {
+  settings_.deferMode = m;
+  engine_.SetDeferMode(m);
+  SetExtState(kExtSection, "defer_mode", ToString(m), true);
+}
+
 // ---------------------------------------------------------------------------
 // Views
 // ---------------------------------------------------------------------------
@@ -235,6 +245,9 @@ std::string App::StatusJson() const {
   j["sync"] = {{"phase", ToString(engine_.GetPhase())},
                {"status", engine_.StatusText()},
                {"pending_incoming", engine_.PendingIncoming()},
+               {"pending_changes", engine_.PendingChanges()},
+               {"deferring", engine_.Deferring()},
+               {"defer_mode", ToString(engine_.GetDeferMode())},
                {"busy", engine_.Busy()}};
   json users = json::array();
   for (const auto& u : client_.Users())

@@ -25,6 +25,7 @@ class SessionWindow {
   void Draw();
   void DrawConnectForm();
   void DrawSession();
+  void DrawDeferMode();
 
   plugin::App& app_;
   bool open_ = false;

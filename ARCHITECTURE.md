@@ -176,7 +176,7 @@ Known noise source: some plugins change their state blob without user interactio
 - Reverting includes what is tied to the denied object: the `tracklist` and tracks created/deleted with it, and both tracks an item moved between (matched by item GUID). Reverting only one side would lose data.
 - States are sent inline in `op.submit` unless they exceed 16 MiB or are not valid UTF-8 (JSON strings must be); those are uploaded with `PUT /blobs` first.
 - Joining: the client sends `sync.since -1`. If the session has content, the snapshot **replaces** the open project (local tracks the session does not have are deleted). If the session is empty, the host's project becomes its content (every local object is sent as `create`), and other clients wait until the host's first transaction arrives, then take it the same way. Until media sync (M5) a joiner should open a new project tab first.
-- Remote states are applied immediately, also during playback (deferral is M4).
+- Remote states are applied right away, except during playback (§8, since M4).
 
 ---
 
@@ -206,6 +206,15 @@ Lock state is shown in the ReaImGui panel (list of tracks with owner name/color)
 - Outgoing changes are still sent immediately during playback.
 - Setting (per user): `defer_mode = always | recording_only | never`. Default `always`.
 - UI shows "N pending changes" during playback.
+
+*(M4)* Implementation notes (`core/sync_engine`):
+- Play state is read with `GetPlayState` on every timer tick. "Playing" means playing and not paused; recording counts also while paused. The setting is stored in ExtState (`defer_mode`).
+- Only once the client is in sync: joining a session and catching up after a reconnect are applied right away, also during playback.
+- Held-back transactions are merged into one that keeps only the latest op per object (memory stays bounded during long playback); its seq covers the replaced ops. Their states are downloaded during playback, so applying after stop only costs the `SetTrackStateChunk` calls, all in one `PreventUIRefresh` block.
+- Local edits are still detected and sent during playback. An edit is only safe if it is based on the newest version, so held-back changes are applied at once (all of them, to keep `seq` order) when:
+  - we hold the lock of an object with held-back changes (e.g. the user selected a track someone else changed since playback started): applied before the user edits it;
+  - a local edit touches an object with held-back changes: the other person's version wins (they committed first), the local edit is replaced and the user gets a notice.
+- The client's `seq` means "everything up to here is applied". The author gets `op.ack` but no `op.broadcast`, and others' lower seqs can still be on their way (downloading, held back), so own acked seqs only advance it once the gap below is closed. *(This also fixes an M3 race: a broadcast immediately followed by our own ack was skipped as already applied.)*
 
 ---
 

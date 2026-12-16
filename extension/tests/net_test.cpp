@@ -154,6 +154,17 @@ void SyncScenario(const ServerUrl& url, const std::string& session) {
   bob.project.RemoveTrack(kD);
   EXPECT(WaitSync({&alice, &bob}, [&] { return alice.project.Find(kD) == alice.project.tracks.end(); }));
 
+  // Bob plays: Alice's change waits until he stops, his own edits still go out (M4).
+  bob.engine.SetTransport(true, false);
+  alice.project.Edit(kA, "TRACK A while Bob plays\n");
+  EXPECT(WaitSync({&alice, &bob}, [&] { return alice.Settled() && bob.engine.PendingChanges() == 1; }));
+  bob.project.Edit(kB, "TRACK B while Bob plays\n");  // he still holds B
+  EXPECT(WaitSync({&alice, &bob}, [&] { return alice.project.State(kB) == "TRACK B while Bob plays\n"; }));
+  EXPECT(bob.project.State(kA) == big);  // still held back
+  bob.engine.SetTransport(false, false);
+  EXPECT(WaitSync({&alice, &bob}, [&] { return bob.Settled() && bob.project.State(kA) == "TRACK A while Bob plays\n"; }));
+  EXPECT(alice.engine.Seq() == bob.engine.Seq());
+
   // Reconnect: Bob misses a change while offline and catches up.
   bob.client.Disconnect();
   bob.client.Connect({url.ws, session, "Bob", "pw"});

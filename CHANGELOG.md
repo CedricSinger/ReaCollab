@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### M4 – Playback deferral
+- Incoming changes are held back while playing or recording and applied after stop, in order and in one UI refresh block. Setting per user in the session window ("Hold others' changes": while playing or recording (default), only while recording, never); stored in ExtState.
+- Held-back transactions are merged per object (only the newest state is kept), and their states are downloaded during playback.
+- Your own edits are still sent during playback. Taking over a track with held-back changes (e.g. selecting it) applies them first; editing an object someone else changed during playback replaces your edit with their version, with a notice.
+- The session window shows "N changes wait for playback to stop"; `ReaCollab_GetStatus` reports `pending_changes`, `deferring` and `defer_mode` under `sync`.
+- Fixed: a change from someone else that arrived right before the ack of your own change could be skipped (M3). Fixed: a track added locally while a remote track list change was applied was not added to the session's track list.
+- Fixed: the extension did not compile on macOS/Linux (`std::min` clashed with SWELL's `min` macro; `NOMINMAX` is now set there too). Built and tested locally on macOS (universal, arm64 and x86_64 via Rosetta); CI still builds Windows only.
+- Tests: deferral, merging, modes, takeover, conflicting edits, the ack race and the track list fix with the fake project; the network test holds back a change on one side against the real server.
+- Not yet verified in REAPER itself (no REAPER installation on the development Mac).
+
 ### M3 – Object sync
 - Tracks (items, takes, FX and their parameters, envelopes, sends, volume/pan, …), the master track, the track list (order, folders, adding/removing tracks), the tempo map and markers/regions sync between all participants.
 - Change detection on REAPER's main thread: project change count plus a full check every 3 s, 150 ms debounce, one transaction per detection. Track chunks are normalized (UI-only and machine-specific fields removed, send sources stored as GUIDs instead of indices); the field list was measured in REAPER 7.39 and is covered by fixture tests.

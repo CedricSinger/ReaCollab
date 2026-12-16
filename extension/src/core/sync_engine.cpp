@@ -41,6 +41,21 @@ const char* ToString(SyncEngine::Phase p) {
   return "?";
 }
 
+const char* ToString(SyncEngine::DeferMode m) {
+  switch (m) {
+    case SyncEngine::DeferMode::Always: return "always";
+    case SyncEngine::DeferMode::RecordingOnly: return "recording_only";
+    case SyncEngine::DeferMode::Never: return "never";
+  }
+  return "?";
+}
+
+std::optional<SyncEngine::DeferMode> ParseDeferMode(const std::string& s) {
+  for (auto m : {SyncEngine::DeferMode::Always, SyncEngine::DeferMode::RecordingOnly, SyncEngine::DeferMode::Never})
+    if (s == ToString(m)) return m;
+  return std::nullopt;
+}
+
 SyncEngine::SyncEngine(SessionClient& client, Project& project, BlobTransfer& blobs, Clock clock)
     : SyncEngine(client, project, blobs, std::move(clock), Timing{}) {}
 
@@ -55,6 +70,8 @@ SyncEngine::SyncEngine(SessionClient& client, Project& project, BlobTransfer& bl
 void SyncEngine::Reset() {
   objs_.clear();
   seq_ = -1;
+  ownSeqs_.clear();
+  catchUp_ = false;
   incoming_.clear();
   held_.clear();
   fetched_.clear();
@@ -86,6 +103,7 @@ void SyncEngine::StartSync() {
   incoming_.clear();
   held_.clear();
   lockWait_.clear();
+  catchUp_ = false;
   syncAnswered_ = false;
   if (outgoing_) outgoingFromEarlierConnection_ = true;
   syncRequestId_ = client_.NextRequestId();
@@ -135,6 +153,7 @@ void SyncEngine::HandleSyncResponse(const proto::Incoming& in) {
       // The session has no project yet: nothing to apply. The host publishes its project
       // (Detect sees every local object as new); others wait for it.
       seq_ = s.seq;
+      AdvanceSeq();
     } else {
       Incoming x;
       x.snapshot = true;
@@ -170,11 +189,36 @@ void SyncEngine::OnLocksChanged() {
 // Tick
 // ---------------------------------------------------------------------------
 
+void SyncEngine::SetTransport(bool playing, bool recording) {
+  playing_ = playing;
+  recording_ = recording;
+}
+
+// Only in Ready: joining and catching up after a reconnect are applied right away.
+bool SyncEngine::Deferring() const {
+  if (phase_ != Phase::Ready) return false;
+  switch (deferMode_) {
+    case DeferMode::Always: return playing_ || recording_;
+    case DeferMode::RecordingOnly: return recording_;
+    case DeferMode::Never: return false;
+  }
+  return false;
+}
+
 void SyncEngine::Tick() {
   if (phase_ == Phase::Offline) return;
   const double now = clock_();
 
-  if (!incoming_.empty()) ProcessIncoming();
+  // During playback incoming changes are held back (§8): merged per object and their
+  // states downloaded, but applied only after stop. A track we hold that has held-back
+  // changes is about to be edited on top of them, so they are applied right away.
+  if (!incoming_.empty() && Deferring() && !catchUp_ && !HoldsPendingObject()) {
+    Coalesce();
+    for (auto& in : incoming_) StatesAvailable(in);  // download now, apply later
+  } else if (!incoming_.empty()) {
+    ProcessIncoming();
+  }
+  if (incoming_.empty()) catchUp_ = false;
 
   if (phase_ == Phase::Syncing && syncAnswered_ && incoming_.empty()) {
     if (outgoing_ && outgoingFromEarlierConnection_) {
@@ -201,7 +245,10 @@ void SyncEngine::Tick() {
   }
   // Not every change bumps the change count (e.g. some API calls without an undo point).
   if (!dirty_ && now - lastScan_ >= timing_.rescanInterval) dirty_ = true;
-  if (!dirty_ || outgoing_ || !lockWait_.empty() || !incoming_.empty()) return;
+  // Incoming changes are normally applied before looking for local ones; held-back ones
+  // do not stop local changes from being sent (Detect checks for overlaps).
+  const bool waitForIncoming = !incoming_.empty() && !(Deferring() && !catchUp_);
+  if (!dirty_ || outgoing_ || !lockWait_.empty() || waitForIncoming) return;
   if (now - lastChange_ < timing_.debounce || now < holdUntil_) return;
   dirty_ = false;
   lastScan_ = now;
@@ -229,7 +276,7 @@ bool SyncEngine::StatesAvailable(Incoming& in) {
   bool ok = true;
   for (const auto& op : in.tx.ops) {
     if (!op.afterHash || op.afterState) continue;
-    if (!in.snapshot && op.seq != 0 && op.seq <= seq_) continue;  // already applied
+    if (Applied(in, op)) continue;
     const std::string& h = *op.afterHash;
     if (fetched_.count(h)) continue;
     if (const ObjInfo* o = FindObj(op.object.Key()); o && o->serverHash == h && o->serverState) {
@@ -261,6 +308,88 @@ void SyncEngine::ProcessIncoming() {
   if (n > 0) ApplyIncoming(n);
 }
 
+// Already applied, or one of ours (e.g. again in a sync answer after a reconnect).
+bool SyncEngine::Applied(const Incoming& in, const proto::Op& op) const {
+  return !in.snapshot && op.seq != 0 && (op.seq <= seq_ || ownSeqs_.count(op.seq));
+}
+
+// seq_ means "everything up to here is applied". Our own seqs come with the ack, possibly
+// before others' lower seqs are applied (still downloading, or held back during playback),
+// so they only move seq_ once the gap below them is closed.
+void SyncEngine::AdvanceSeq() {
+  ownSeqs_.erase(ownSeqs_.begin(), ownSeqs_.upper_bound(seq_));
+  while (!ownSeqs_.empty() && *ownSeqs_.begin() == seq_ + 1) {
+    ++seq_;
+    ownSeqs_.erase(ownSeqs_.begin());
+  }
+}
+
+// Merges consecutive held-back transactions into one that keeps only the latest op per
+// object: during long playback only the newest state of each object matters. Snapshots
+// and our own transaction (seen again after a reconnect) stay separate.
+void SyncEngine::Coalesce() {
+  if (incoming_.size() < 2) return;
+  auto mergeable = [&](const Incoming& in) {
+    return !in.snapshot && !(outgoing_ && in.tx.txId == outgoing_->txId);
+  };
+  std::deque<Incoming> out;
+  for (auto& in : incoming_) {
+    if (out.empty() || !mergeable(out.back()) || !mergeable(in)) {
+      out.push_back(std::move(in));
+      continue;
+    }
+    Incoming& m = out.back();
+    if (!m.merged) {
+      for (const auto& op : m.tx.ops) {
+        m.authors[op.object.Key()] = m.tx.author;
+        m.seq = std::max(m.seq, op.seq);
+      }
+      m.merged = true;
+      m.tx.txId.clear();
+      m.tx.author.clear();
+    }
+    for (auto& op : in.tx.ops) {
+      const std::string key = op.object.Key();
+      m.authors[key] = in.tx.author;
+      m.seq = std::max(m.seq, op.seq);
+      auto it = std::find_if(m.tx.ops.begin(), m.tx.ops.end(),
+                             [&](const proto::Op& o) { return o.object.Key() == key; });
+      if (it != m.tx.ops.end()) *it = std::move(op);
+      else m.tx.ops.push_back(std::move(op));
+    }
+  }
+  incoming_ = std::move(out);
+
+  // Downloaded states of replaced ops are not needed anymore.
+  std::set<std::string> used;
+  for (const auto& in : incoming_)
+    for (const auto& op : in.tx.ops)
+      if (op.afterHash) used.insert(*op.afterHash);
+  for (auto it = fetched_.begin(); it != fetched_.end();)
+    it = used.count(it->first) ? std::next(it) : fetched_.erase(it);
+}
+
+bool SyncEngine::HoldsPendingObject() const {
+  for (const auto& in : incoming_)
+    for (const auto& op : in.tx.ops)
+      if (!Applied(in, op) && client_.HoldsLock(op.object)) return true;
+  return false;
+}
+
+std::map<std::string, std::string> SyncEngine::PendingAuthors() const {
+  std::map<std::string, std::string> out;
+  for (const auto& in : incoming_)
+    for (const auto& op : in.tx.ops) {
+      if (Applied(in, op)) continue;
+      const std::string key = op.object.Key();
+      auto a = in.authors.find(key);
+      out[key] = a != in.authors.end() ? a->second : in.tx.author;
+    }
+  for (const auto& in : held_)
+    for (const auto& op : in.tx.ops) out[op.object.Key()] = in.tx.author;
+  return out;
+}
+
 void SyncEngine::ApplyIncoming(size_t count) {
   struct Final {
     ObjectRef ref;
@@ -286,8 +415,9 @@ void SyncEngine::ApplyIncoming(size_t count) {
       for (const auto& op : in.tx.ops) maxSeq = std::max(maxSeq, op.seq);
       continue;
     }
+    if (in.merged) maxSeq = std::max(maxSeq, in.seq);  // includes the replaced ops
     for (const auto& op : in.tx.ops) {
-      if (!in.snapshot && op.seq != 0 && op.seq <= seq_) continue;
+      if (Applied(in, op)) continue;
       Final f{op.object, op.afterHash, std::nullopt};
       if (op.afterHash) {
         if (op.afterState) {
@@ -330,7 +460,8 @@ void SyncEngine::ApplyIncoming(size_t count) {
       if (IsTrack(lo.object) && !final.count(key)) changes.push_back({lo.object, std::nullopt});
 
   ApplyAndRecord(changes, local);
-  seq_ = maxSeq;
+  seq_ = std::max(seq_, maxSeq);
+  AdvanceSeq();
   if (strict && ServerHasProject()) strictNext_ = false;
 }
 
@@ -373,6 +504,23 @@ void SyncEngine::ApplyAndRecord(std::vector<Change> changes, const std::map<std:
   }
   for (const auto& c : changes)
     if (!after.count(c.object.Key())) Obj(c.object).localBase = std::nullopt;
+
+  // Tracks added here but not sent yet stay after the applied track list. They are a local
+  // change of the track list, so its base is what was applied, not what is there now.
+  for (const auto& c : changes) {
+    if (!(c.object == kTrackList) || !c.state) continue;
+    auto it = after.find(kTrackList.Key());
+    const auto applied = state::ParseTrackList(*c.state);
+    const auto now = it != after.end() ? state::ParseTrackList(it->second.state) : std::nullopt;
+    if (!applied || !now) continue;
+    std::set<std::string> listed;
+    for (const auto& e : *applied) listed.insert(e.guid);
+    for (const auto& e : *now)
+      if (!listed.count(e.guid)) {
+        Obj(kTrackList).localBase = Sha256Hex(*c.state);
+        break;
+      }
+  }
 }
 
 bool SyncEngine::ServerHasProject() const {
@@ -404,6 +552,28 @@ void SyncEngine::Detect() {
     if (h != (o ? o->localBase : std::nullopt)) changed.insert(key);
   }
   if (changed.empty()) return;
+
+  // Held back during playback: a local change to an object someone else changed in the
+  // meantime is based on an old version. Their version wins (they committed first): apply
+  // everything held back now, then look again.
+  if (!incoming_.empty()) {
+    const auto pending = PendingAuthors();
+    std::vector<std::pair<ObjectRef, std::string>> conflicts;  // object, author
+    for (const auto& key : changed)
+      if (auto it = pending.find(key); it != pending.end()) conflicts.emplace_back(refs[key], it->second);
+    if (!conflicts.empty()) {
+      size_t shown = 0;
+      for (const auto& [ref, author] : conflicts) {
+        if (++shown > 3) break;
+        const std::string who = author.empty() ? "Someone" : client_.UserName(author);
+        Tell(ref, who + " changed " + project_.DisplayName(ref) +
+                      " while you were playing; your change was replaced with theirs.");
+      }
+      catchUp_ = true;
+      dirty_ = true;
+      return;
+    }
+  }
 
   // Who may change what: objects held by someone else are reverted (with everything
   // tied to them); objects nobody holds are locked first.
@@ -575,7 +745,8 @@ void SyncEngine::HandleAck(const proto::OpAck& ack) {
     o.localBase = op.afterHash;
     client_.KeepLock(op.object);
   }
-  for (int64_t s : ack.seqs) seq_ = std::max(seq_, s);
+  ownSeqs_.insert(ack.seqs.begin(), ack.seqs.end());
+  AdvanceSeq();
   outgoing_.reset();
   dirty_ = true;
 }
@@ -619,6 +790,8 @@ void SyncEngine::Tell(const ObjectRef& o, const std::string& text) {
 
 size_t SyncEngine::PendingIncoming() const { return incoming_.size() + held_.size(); }
 
+size_t SyncEngine::PendingChanges() const { return PendingAuthors().size(); }
+
 bool SyncEngine::Busy() const { return outgoing_.has_value() || !lockWait_.empty(); }
 
 std::string SyncEngine::StatusText() const {
@@ -629,6 +802,10 @@ std::string SyncEngine::StatusText() const {
                                : "Syncing with the server (" + std::to_string(fetching_.size()) + " downloads)…";
     case Phase::WaitingForHost: return "Waiting for the host to share the project…";
     case Phase::Ready:
+      if (!incoming_.empty() && Deferring() && !catchUp_) {
+        const size_t n = PendingChanges();
+        return std::to_string(n) + (n == 1 ? " change waits" : " changes wait") + " for playback to stop";
+      }
       if (!incoming_.empty()) return "Applying changes…";
       if (Busy()) return "Sending changes…";
       return "In sync";

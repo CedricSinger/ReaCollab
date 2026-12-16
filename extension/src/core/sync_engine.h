@@ -1,8 +1,8 @@
 #pragma once
 
-// Object sync (ARCHITECTURE.md §5, §6, §7): detects local changes, turns them into
-// transactions, applies other users' transactions, and reverts changes to objects
-// someone else holds. Independent of REAPER: the project is accessed through
+// Object sync (ARCHITECTURE.md §5–§8): detects local changes, turns them into
+// transactions, applies other users' transactions (held back during playback), and
+// reverts changes to objects someone else holds. Independent of REAPER: the project is accessed through
 // `Project`, blobs through `BlobTransfer`. Everything runs on one thread.
 //
 // Per object the engine remembers the server's version (hash and text) and
@@ -69,6 +69,13 @@ class SyncEngine : public SessionListener {
     Ready,
   };
 
+  // When incoming changes are held back (§8).
+  enum class DeferMode {
+    Always,         // while playing or recording
+    RecordingOnly,  // while recording
+    Never,
+  };
+
   struct Timing {
     double debounce = 0.15;     // wait this long after the last local change
     double retryDelay = 2;      // failed blob transfers
@@ -80,12 +87,19 @@ class SyncEngine : public SessionListener {
   SyncEngine(SessionClient& client, Project& project, BlobTransfer& blobs, Clock clock, Timing timing);
 
   void Tick();
+  void SetTransport(bool playing, bool recording);
+  void SetDeferMode(DeferMode m) { deferMode_ = m; }
+  DeferMode GetDeferMode() const { return deferMode_; }
   void OnBlobFetched(const std::string& hash, std::optional<std::string> data);
   void OnBlobStored(const std::string& hash, bool ok);
 
   Phase GetPhase() const { return phase_; }
   int64_t Seq() const { return seq_; }
   size_t PendingIncoming() const;
+  // Incoming changes are being held back right now (playback, recording).
+  bool Deferring() const;
+  // Objects with incoming changes that are not applied yet.
+  size_t PendingChanges() const;
   bool Busy() const;  // something is on its way to the server
   std::string StatusText() const;
 
@@ -107,8 +121,10 @@ class SyncEngine : public SessionListener {
   struct Incoming {
     proto::Transaction tx;
     bool snapshot = false;  // replaces everything: objects not listed do not exist
-    int64_t seq = 0;        // snapshot: the server's seq
+    int64_t seq = 0;        // snapshot: the server's seq; merged: highest seq it covers
     bool prepared = false;  // snapshot: local states matched against the hashes
+    bool merged = false;    // several transactions coalesced (only the latest op per object)
+    std::map<std::string, std::string> authors{};  // merged: object key -> author of its op
   };
 
   struct Outgoing {
@@ -126,6 +142,11 @@ class SyncEngine : public SessionListener {
   void HandleReject(const proto::OpReject& r);
 
   void ProcessIncoming();
+  void Coalesce();
+  bool Applied(const Incoming& in, const proto::Op& op) const;
+  bool HoldsPendingObject() const;
+  std::map<std::string, std::string> PendingAuthors() const;  // object key -> author
+  void AdvanceSeq();
   bool StatesAvailable(Incoming& in);
   void ApplyIncoming(size_t count);
   void Detect();
@@ -150,7 +171,8 @@ class SyncEngine : public SessionListener {
 
   Phase phase_ = Phase::Offline;
   std::string sessionKey_;
-  int64_t seq_ = -1;  // last applied server seq; -1 = nothing yet
+  int64_t seq_ = -1;  // every seq up to here is applied; -1 = nothing yet
+  std::set<int64_t> ownSeqs_;  // our acked seqs above seq_ (others' may still be on their way)
   std::map<std::string, ObjInfo> objs_;
 
   std::string syncRequestId_;
@@ -170,8 +192,15 @@ class SyncEngine : public SessionListener {
   double lastScan_ = -1e9;
   double holdUntil_ = 0;  // back off after failures
   int lastCount_ = -1;
+
+  DeferMode deferMode_ = DeferMode::Always;
+  bool playing_ = false;
+  bool recording_ = false;
+  bool catchUp_ = false;  // apply held-back changes now (a local edit needs them)
 };
 
 const char* ToString(SyncEngine::Phase p);
+const char* ToString(SyncEngine::DeferMode m);
+std::optional<SyncEngine::DeferMode> ParseDeferMode(const std::string& s);
 
 }  // namespace reacollab

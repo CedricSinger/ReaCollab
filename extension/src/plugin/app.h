@@ -28,6 +28,7 @@ struct Settings {
   std::string userName;
   std::string password;
   bool create = false;
+  SyncEngine::DeferMode deferMode = SyncEngine::DeferMode::Always;  // saved on change
 
   void Load();
   void Save() const;
@@ -59,6 +60,7 @@ class App {
   // Returns an error message, or "" when the connection attempt started.
   std::string Connect(const Settings& s);
   void Disconnect();
+  void SetDeferMode(SyncEngine::DeferMode m);
 
   SessionClient& Client() { return client_; }
   const SyncEngine& Sync() const { return engine_; }

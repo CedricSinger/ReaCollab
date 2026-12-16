@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <utility>
 
 #include <reaper_imgui_functions.h>
 
@@ -114,13 +115,14 @@ void SessionWindow::DrawConnectForm() {
   ImGui::InputText(ctx_, "Password", password_.data(), static_cast<int>(password_.size()),
                    ImGui::InputTextFlags_Password);
   ImGui::Checkbox(ctx_, "Create session (I am the host)", &create_);
+  DrawDeferMode();
   ImGui::TextWrapped(ctx_, create_ ? "If the session is new, the open project becomes its content. If it "
                                      "exists already, joining replaces the open project with it."
                                    : "Joining replaces the tracks, tempo map and markers of the open project "
                                      "with the session's. Open a new project tab first.");
   ImGui::Spacing(ctx_);
   if (ImGui::Button(ctx_, "Connect")) {
-    plugin::Settings s;
+    plugin::Settings s = app_.GetSettings();
     s.server = server_.data();
     s.session = session_.data();
     s.userName = userName_.data();
@@ -142,7 +144,10 @@ void SessionWindow::DrawSession() {
   const std::string sync = app_.Sync().StatusText();
   if (!sync.empty()) {
     ImGui::SameLine(ctx_);
-    ImGui::TextDisabled(ctx_, sync.c_str());
+    if (app_.Sync().Deferring() && app_.Sync().PendingChanges() > 0)
+      ImGui::TextColored(ctx_, kYellow, sync.c_str());  // "N changes wait for playback to stop"
+    else
+      ImGui::TextDisabled(ctx_, sync.c_str());
   }
 
   ImGui::SeparatorText(ctx_, "People");
@@ -190,6 +195,9 @@ void SessionWindow::DrawSession() {
     ImGui::EndTable(ctx_);
   }
 
+  ImGui::SeparatorText(ctx_, "Playback");
+  DrawDeferMode();
+
   const auto& notices = client.Notices();
   if (!notices.empty()) {
     ImGui::SeparatorText(ctx_, "Notices");
@@ -202,6 +210,28 @@ void SessionWindow::DrawSession() {
                                    : n.text;
       ImGui::TextWrapped(ctx_, text.c_str());
     }
+  }
+}
+
+// Whether other people's changes wait while you listen (ARCHITECTURE.md §8).
+void SessionWindow::DrawDeferMode() {
+  using Mode = SyncEngine::DeferMode;
+  static constexpr std::pair<Mode, const char*> kModes[] = {
+      {Mode::Always, "while playing or recording"},
+      {Mode::RecordingOnly, "only while recording"},
+      {Mode::Never, "never"},
+  };
+  const Mode current = app_.GetSettings().deferMode;
+  const char* preview = kModes[0].second;
+  for (const auto& [m, label] : kModes)
+    if (m == current) preview = label;
+  ImGui::SetNextItemWidth(ctx_, 200);
+  if (ImGui::BeginCombo(ctx_, "Hold others' changes", preview)) {
+    for (const auto& [m, label] : kModes) {
+      bool selected = m == current;
+      if (ImGui::Selectable(ctx_, label, &selected)) app_.SetDeferMode(m);
+    }
+    ImGui::EndCombo(ctx_);
   }
 }
 
