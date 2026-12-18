@@ -200,6 +200,7 @@ void SessionClient::HandleWelcome(const proto::Incoming& in) {
   for (const auto& l : w.locks) locks_[l.object.Key()] = l;
   pendingRelease_.clear();
   lastPing_ = clock_();
+  transport_.SetKeepAlive(proto::MakePing("keepalive"));
   status_ = "Connected to session \"" + params_.session + "\"";
 
   // Locks kept across a reconnect but no longer selected are released after the grace period.

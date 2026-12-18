@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### REAPER test of M4–M8
+- M4–M8 tested with two REAPER 7.39 instances on Windows: media transfer, holding back changes while playing, undo/redo/restore, recording, plug-in exchange (JSFX), plug-in data files (ReaSamplOmatic5000), remote rendering with proxy tracks, saving and reopening a project with a proxy. Results and what is still open: ARCHITECTURE.md §9, §12.4, §12.5.
+- Fixed: a session was dropped while REAPER showed a modal dialog (e.g. "New Version Notification") or rendered for long, because REAPER runs no extension timers then and the heartbeat stopped; the client kept showing "In sync". The WebSocket transport now has a keepalive thread that sends the heartbeat while the main thread is blocked (up to 180 s; a REAPER that really hangs is still dropped).
+- Fixed: after installing a JSFX it was still listed as missing and its FX stayed offline (REAPER before 7.42 cannot re-read its JSFX list). The manifest now also lists JSFX found in the `Effects` folder, and the tracks that use a newly installed plug-in are set again so REAPER loads it.
+- Fixed: a JSFX install told the user to rescan VST/CLAP plug-ins.
+- Fixed: package sizes below 1 MB were shown as "1 MB".
+- Fixed: **Ask** could be clicked again while a request was under way; it now shows "(asked)".
+- Fixed: when packing a plug-in stopped at the size limit, the partial `.zip.part` file stayed behind on Windows.
+- `wss://` and `https://` server addresses are refused with a clear message: this build has no TLS yet (use `ws://` over Tailscale).
+- CI: the server workflow uploads ready-to-run server binaries (Windows, Linux, macOS arm64) as the `reacollab-server` artifact.
+- Tests: busy client keeps its session (network test), JSFX found in the Effects folder, sizes, reload after install.
+
 ### M8 – Remote rendering
 - New object type `render` (ID: track GUID): rendered audio of a track for participants who miss one of its plug-ins. Its state names the input hash, length, rate, renderer and the audio file as a media reference, so the audio travels through the media pipeline. Render objects live in memory, are written only by the renderer, are sent as transactions of their own ("Rendered audio") and are neither listed in the history nor undoable.
 - Every client plans the same way from the server states and manifests: who needs a render (online users missing an FX), who renders it (the track's last editor if they have every FX, else the capable online user with the smallest id), whether a render is current (input hash over the track without fader and mute, the tempo map and the tracks sending into it).

@@ -428,7 +428,7 @@ struct TestPluginHost : PluginHost {
     std::error_code ec;
     std::filesystem::remove(path, ec);
   }
-  void Rescan() override { ++rescans; }
+  void Rescan(const proto::PluginEntry&) override { ++rescans; }
 };
 
 // Plug-ins (M7): Bob misses Alice's VST3, asks for it, Alice sends it, Bob installs it. The
@@ -668,6 +668,40 @@ void RenderScenario(const ServerUrl& url, const std::string& session) {
 
 }  // namespace
 
+// A client whose thread is busy (REAPER with a modal dialog, or rendering) longer than the
+// server's heartbeat timeout (15 s) keeps its session and locks: the transport's keepalive
+// thread pings for it.
+void BusyClientScenario(const ServerUrl& url, const std::string& session) {
+  const std::string track = "{00000000-0000-0000-0000-0000000000B5}";
+  const ObjectRef ref = ObjectRef::Track(track);
+  SessionClient::Timing timing;
+  Peer carol(timing), dave(timing);
+  carol.client.Connect({url.ws, session, "Carol", "pw", "", /*create=*/true});
+  EXPECT(WaitFor({&carol}, [&] { return carol.client.State() == ConnState::Connected; }));
+  dave.client.Connect({url.ws, session, "Dave", "pw"});
+  EXPECT(WaitFor({&carol, &dave}, [&] { return dave.client.State() == ConnState::Connected; }));
+  carol.client.SetSelectedTracks({track});
+  EXPECT(WaitFor({&carol, &dave}, [&] { return dave.client.LockHolder(ref) == carol.client.UserId(); }));
+  const std::string carolId = carol.client.UserId();
+
+  // Carol is not pumped for 25 s (heartbeat timeout plus the server's sweep interval); Dave is.
+  bool droppedMeanwhile = false;
+  const double end = Now() + 25;
+  while (Now() < end) {
+    dave.Pump();
+    const auto* c = dave.client.FindUser(carolId);
+    if (!c || !c->online || dave.client.LockHolder(ref) != carolId) droppedMeanwhile = true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  EXPECT(!droppedMeanwhile);
+  // Carol's own server timeout must not fire on the first tick after the pause either.
+  carol.Pump();
+  EXPECT(carol.client.State() == ConnState::Connected);
+  EXPECT(WaitFor({&carol, &dave}, [&] { return carol.client.HoldsLock(ref); }, 2));
+  carol.client.Disconnect();
+  dave.client.Disconnect();
+}
+
 int main() {
   const char* server = std::getenv("REACOLLAB_TEST_SERVER");
   if (!server || !*server) {
@@ -737,6 +771,7 @@ int main() {
   HistoryScenario(*url, session + "-history");
   PluginScenario(*url, session + "-plugins");
   RenderScenario(*url, session + "-render");
+  BusyClientScenario(*url, session + "-busy");
 
   std::printf("%s\n", g_failures == 0 ? "net test passed" : "net test FAILED");
   return g_failures == 0 ? 0 : 1;

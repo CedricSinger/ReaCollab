@@ -22,20 +22,25 @@ std::string Identity(const plugins::FxUse& fx) {
   return fx.format + "|" + Lower(fx.format == "JS" ? fx.file : (fx.name.empty() ? fx.file : fx.name));
 }
 
-std::string FormatSize(uint64_t bytes) {
-  const double mb = double(bytes) / (1024.0 * 1024.0);
-  char buf[32];
-  std::snprintf(buf, sizeof buf, mb >= 1024 ? "%.1f GB" : "%.1f MB", mb >= 1024 ? mb / 1024 : mb);
-  return buf;
-}
 
-bool Active(TransferState s) {
+
+}  // namespace
+
+bool TransferActive(TransferState s) {
   return s == TransferState::Waiting || s == TransferState::Offered || s == TransferState::Downloading ||
          s == TransferState::Installing || s == TransferState::Asked || s == TransferState::Packing ||
          s == TransferState::Uploading || s == TransferState::Sent;
 }
 
-}  // namespace
+std::string FormatSize(uint64_t bytes) {
+  char buf[32];
+  const double kb = double(bytes) / 1024.0, mb = kb / 1024.0;
+  if (bytes < 1024) std::snprintf(buf, sizeof buf, "%u bytes", unsigned(bytes));
+  else if (mb < 1) std::snprintf(buf, sizeof buf, "%.0f KB", kb);
+  else if (mb < 1024) std::snprintf(buf, sizeof buf, "%.1f MB", mb);
+  else std::snprintf(buf, sizeof buf, "%.1f GB", mb / 1024);
+  return buf;
+}
 
 const char* ToString(TransferState s) {
   switch (s) {
@@ -211,7 +216,7 @@ std::string PluginSync::Request(const plugins::FxUse& fx, const std::string& own
     return {};
   }
   for (const auto& t : transfers_)
-    if (t.mine && t.peer == owner && t.plugin == *e && Active(t.state)) return t.id;
+    if (t.mine && t.peer == owner && t.plugin == *e && TransferActive(t.state)) return t.id;
 
   Transfer t;
   t.id = proto::NewUuid();
@@ -278,7 +283,8 @@ void PluginSync::OnInstalled(const std::string& job, bool ok, const std::string&
   t->packagePath.clear();
   Set(*t, TransferState::Installed, message);
   Tell("Installed " + t->plugin.name + (message.empty() ? "" : " (" + message + ")") + ". Rescanning plug-ins.");
-  host_.Rescan();
+  host_.Rescan(t->plugin);
+  host_.ReloadTracksUsing(t->plugin);
 }
 
 // ---------------------------------------------------------------------------
@@ -353,7 +359,7 @@ void PluginSync::OnPackageUploaded(const std::string& hash, bool ok) {
 
 void PluginSync::Dismiss(const std::string& id) {
   transfers_.erase(std::remove_if(transfers_.begin(), transfers_.end(),
-                                  [&](const Transfer& t) { return t.id == id && !Active(t.state); }),
+                                  [&](const Transfer& t) { return t.id == id && !TransferActive(t.state); }),
                    transfers_.end());
 }
 
@@ -377,7 +383,7 @@ void PluginSync::OnSessionMessage(const proto::Incoming& in) {
       if (it == messageIds_.end()) return;
       const std::string id = it->second;
       messageIds_.erase(it);
-      if (Transfer* t = Find(id); t && Active(t->state)) Fail(*t, proto::ParseError(in.body).message);
+      if (Transfer* t = Find(id); t && TransferActive(t->state)) Fail(*t, proto::ParseError(in.body).message);
       return;
     }
     if (in.type.rfind("plugin.", 0) != 0 || in.type == "plugin.manifest") return;
@@ -409,7 +415,7 @@ void PluginSync::OnSessionMessage(const proto::Incoming& in) {
       Tell(Name(m.from) + " sent " + t->plugin.name + " (" + FormatSize(m.package.size) +
            "). Open the Plugins window to install it.");
     } else if (in.type == "plugin.decline") {
-      if (!t || t->peer != m.from || !Active(t->state)) return;
+      if (!t || t->peer != m.from || !TransferActive(t->state)) return;
       if (!t->packagePath.empty()) host_.RemovePackage(t->packagePath);
       t->packagePath.clear();
       const std::string why = m.reason.empty() ? std::string("no reason given") : m.reason;

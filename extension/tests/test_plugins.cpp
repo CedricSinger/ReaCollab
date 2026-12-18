@@ -260,6 +260,7 @@ struct FakeHost : PluginHost {
   std::vector<std::pair<std::string, std::string>> installs;
   std::vector<std::string> removed;
   int rescans = 0;
+  std::vector<proto::PluginEntry> reloads;
   std::vector<PackItem> PluginFiles(const proto::PluginEntry&) override { return files; }
   void Pack(const std::string& job, const PackJob& j) override { packs.emplace_back(job, j); }
   void UploadPackage(const std::string& hash, const std::string& path) override { uploads.emplace_back(hash, path); }
@@ -268,7 +269,8 @@ struct FakeHost : PluginHost {
     installs.emplace_back(job, path);
   }
   void RemovePackage(const std::string& path) override { removed.push_back(path); }
-  void Rescan() override { ++rescans; }
+  void Rescan(const proto::PluginEntry&) override { ++rescans; }
+  void ReloadTracksUsing(const proto::PluginEntry& e) override { reloads.push_back(e); }
 };
 
 struct Side {
@@ -397,6 +399,7 @@ TEST_CASE("plugin sync: request, offer, install") {
   CHECK(bob.host.installs.size() == 1 && bob.host.installs[0].second == "/dl/p.zip");
   bob.plugins.OnInstalled(id, true, "~/Library/Audio/Plug-Ins/VST3");
   CHECK(bob.plugins.FindTransfer(id)->state == TransferState::Installed);
+  CHECK(bob.host.reloads.size() == 1 && bob.host.reloads[0].name == bob.plugins.FindTransfer(id)->plugin.name);
   CHECK(bob.host.rescans == 1 && bob.host.removed == std::vector<std::string>{"/dl/p.zip"});
   auto rec = bob.t.Take("plugin.received");
   CHECK(rec.size() == 1 && rec[0]["request_id"] == id);
@@ -483,4 +486,14 @@ TEST_CASE("plugin sync: refusals, declines and failures") {
   // A new session forgets everything.
   alice.client.Disconnect();
   CHECK(alice.plugins.Transfers().empty());
+}
+
+TEST_CASE("plugin sync: sizes and JSFX keys") {
+  CHECK(FormatSize(333) == "333 bytes");
+  CHECK(FormatSize(40 * 1024) == "40 KB");
+  CHECK(FormatSize(uint64_t(3) * 1024 * 1024 + 200 * 1024) == "3.2 MB");
+  CHECK(FormatSize(uint64_t(3) << 30) == "3.0 GB");
+  CHECK(plugins::JsKey("ReaCollabTest\\Tone.JSFX") == plugins::JsKey("reacollabtest/tone"));
+  CHECK(TransferActive(TransferState::Asked));
+  CHECK(!TransferActive(TransferState::Installed));
 }

@@ -158,6 +158,12 @@ void ReaperPluginHost::RefreshManifest() {
       if (e.format != "JS")
         if (const std::string path = net::ResolvePluginPath(e, index, effects); !path.empty())
           e.version = net::ReadPluginVersion(path);
+    // JSFX REAPER has not listed yet (installed while it runs; REAPER < 7.42 cannot re-read them).
+    std::set<std::string> js;
+    for (const auto& e : entries)
+      if (e.format == "JS") js.insert(plugins::JsKey(e.ident.empty() ? e.file : e.ident));
+    for (auto& e : net::FindJsEffects(effects))
+      if (js.insert(plugins::JsKey(e.ident)).second) entries.push_back(std::move(e));
     return [this, index = std::move(index), entries = std::move(entries)]() mutable {
       index_ = std::move(index);
       proto::UserManifest m;
@@ -209,11 +215,17 @@ void ReaperPluginHost::RemovePackage(const std::string& path) {
   fs::remove(net::P(path), ec);
 }
 
-void ReaperPluginHost::Rescan() {
+void ReaperPluginHost::ReloadTracksUsing(const proto::PluginEntry& plugin) {
+  if (reload_) reload_(plugin);
+}
+
+void ReaperPluginHost::Rescan(const proto::PluginEntry& plugin) {
   const char* name = nullptr;
   const char* ident = nullptr;
-  EnumInstalledFX(-1, &name, &ident);  // re-reads JSFX (REAPER 7.42+)
-  if (const int cmd = FindRescanAction()) Main_OnCommand(cmd, 0);
+  EnumInstalledFX(-1, &name, &ident);  // re-reads JSFX (REAPER 7.42+); older ones: see RefreshManifest
+  if (plugin.format == "JS") {
+    // REAPER loads a JSFX from its file; no plug-in scan needed.
+  } else if (const int cmd = FindRescanAction()) Main_OnCommand(cmd, 0);
   else if (tell_)
     tell_("REAPER has to scan for the new plug-in: Options > Preferences > Plug-ins > VST/CLAP > Re-scan.");
   RefreshManifest();

@@ -27,6 +27,10 @@ class Transport {
   virtual void Open(const std::string& url) = 0;
   virtual void Close() = 0;
   virtual void Send(const std::string& text) = 0;
+  // Message the transport may send on its own while the caller's thread is busy (e.g. REAPER
+  // shows a modal dialog or renders), so the server does not drop the session. Set once the
+  // session is up; Open() and Close() switch it off again.
+  virtual void SetKeepAlive(const std::string& /*text*/) {}
 };
 
 struct ConnectParams {

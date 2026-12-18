@@ -31,6 +31,12 @@ std::map<std::string, std::string> IndexPluginFolders(const std::vector<std::str
 std::string ResolvePluginPath(const proto::PluginEntry& e, const std::map<std::string, std::string>& index,
                               const std::string& effectsDir);
 
+// JSFX files below REAPER's Effects folder (files with a "desc:" line; .jsfx-inc libraries are
+// skipped). ident and file are the '/'-separated path below the folder, as REAPER names JSFX.
+// REAPER before 7.42 cannot re-read its JSFX list, so a JSFX installed while it runs is only
+// found this way.
+std::vector<proto::PluginEntry> FindJsEffects(const std::string& effectsDir);
+
 // Version from a bundle's moduleinfo.json (VST3) or Info.plist (macOS); "" when unknown.
 std::string ReadPluginVersion(const std::string& path);
 

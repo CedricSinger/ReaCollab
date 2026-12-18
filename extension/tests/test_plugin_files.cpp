@@ -1,5 +1,6 @@
 // Plugin packages on disk: zip round trips, packing, installing (ARCHITECTURE.md §12.3).
 
+#include <algorithm>
 #include <atomic>
 #include <filesystem>
 #include <fstream>
@@ -320,6 +321,26 @@ TEST_CASE("plugin files: JSFX install keeps identical files, refuses different o
   CHECK(!net::InstallPackage(packed->path, p, targets, message));
   CHECK(ReadFile(other / "shared.jsfx-inc") == "// changed\n");
   CHECK(!fs::exists(other / "Saike" / "comp.jsfx"));
+}
+
+TEST_CASE("plugin files: JSFX found in the Effects folder") {
+  TempDir t;
+  const fs::path fx = t.path / "Effects";
+  WriteFile(fx / "Saike" / "comp.jsfx", "// a comment\r\ndesc:  Saike Comp  \r\nslider1:0<0,1>x\r\n");
+  WriteFile(fx / "utility" / "volume", "\xEF\xBB\xBF" "desc:Volume\n@sample\n");
+  WriteFile(fx / "Saike" / "lib.jsfx-inc", "desc:not an effect\n");
+  WriteFile(fx / "Saike" / "readme.txt", "just text\n");
+  WriteFile(fx / ".git" / "x.jsfx", "desc:hidden\n");
+  auto found = net::FindJsEffects(fx.string());
+  std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.ident < b.ident; });
+  CHECK(found.size() == 2);
+  if (found.size() != 2) return;
+  CHECK(found[0].ident == "Saike/comp.jsfx");
+  CHECK(found[0].name == "Saike Comp");
+  CHECK(found[0].format == "JS");
+  CHECK(found[1].ident == "utility/volume");
+  CHECK(found[1].name == "Volume");
+  CHECK(net::FindJsEffects((t.path / "missing").string()).empty());
 }
 
 TEST_CASE("plugin files: packing stops at the size limit") {

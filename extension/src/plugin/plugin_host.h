@@ -42,7 +42,9 @@ class ReaperPluginHost : public PluginHost {
   void DownloadPackage(const std::string& hash) override;
   void Install(const std::string& job, const std::string& path, const proto::PluginPackage& p) override;
   void RemovePackage(const std::string& path) override;
-  void Rescan() override;
+  void Rescan(const proto::PluginEntry& plugin) override;
+  void ReloadTracksUsing(const proto::PluginEntry& plugin) override;
+  void SetReload(std::function<void(const proto::PluginEntry&)> f) { reload_ = std::move(f); }
 
  private:
   std::vector<std::string> SearchFolders() const;
@@ -52,6 +54,7 @@ class ReaperPluginHost : public PluginHost {
   Tell tell_;
   PluginSync* sync_ = nullptr;
   net::InstallTargets targets_;
+  std::function<void(const proto::PluginEntry&)> reload_;
   std::map<std::string, std::string> index_;  // lower-case file name -> path
   net::Worker worker_;                         // last: joined first
 };

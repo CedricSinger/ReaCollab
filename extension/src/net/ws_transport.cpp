@@ -1,13 +1,26 @@
 #include "net/ws_transport.h"
 
+#include <chrono>
+
 #include <ixwebsocket/IXNetSystem.h>
 #include <ixwebsocket/IXWebSocket.h>
 
 namespace reacollab::net {
 
-WsTransport::WsTransport() { ix::initNetSystem(); }
+WsTransport::WsTransport() {
+  ix::initNetSystem();
+  lastPoll_ = Now();
+  keepThread_ = std::thread([this] { KeepAliveLoop(); });
+}
 
 WsTransport::~WsTransport() {
+  {
+    std::lock_guard<std::mutex> lock(keepMu_);
+    keepStop_ = true;
+    keepWs_.reset();
+  }
+  keepCv_.notify_all();
+  if (keepThread_.joinable()) keepThread_.join();
   RetireCurrent();
   JoinFinishedClosers(/*all=*/true);
   ix::uninitNetSystem();
@@ -43,13 +56,39 @@ void WsTransport::Open(const std::string& url) {
   ws_ = std::move(ws);
 }
 
+double WsTransport::Now() {
+  using namespace std::chrono;
+  return duration<double>(steady_clock::now().time_since_epoch()).count();
+}
+
+void WsTransport::SetKeepAlive(const std::string& text) {
+  std::lock_guard<std::mutex> lock(keepMu_);
+  keepText_ = text;
+  keepWs_ = text.empty() ? nullptr : ws_;
+}
+
+void WsTransport::KeepAliveLoop() {
+  std::unique_lock<std::mutex> lock(keepMu_);
+  while (!keepStop_) {
+    keepCv_.wait_for(lock, std::chrono::seconds(1));
+    if (keepStop_ || !keepWs_ || keepText_.empty()) continue;
+    const double now = Now();
+    if (now - lastSend_.load() < kKeepAliveInterval || now - lastPoll_.load() > kMaxMainStall) continue;
+    if (keepWs_->getReadyState() != ix::ReadyState::Open) continue;
+    keepWs_->sendText(keepText_);  // thread-safe in IXWebSocket
+    lastSend_ = now;
+  }
+}
+
 void WsTransport::Close() {
   ++gen_;  // drop pending and future events of the old connection
   RetireCurrent();
 }
 
 void WsTransport::Send(const std::string& text) {
-  if (ws_) ws_->sendText(text);  // IXWebSocket::sendText is thread-safe
+  if (!ws_) return;
+  ws_->sendText(text);  // IXWebSocket::sendText is thread-safe
+  lastSend_ = Now();
 }
 
 void WsTransport::Push(Event e) {
@@ -58,6 +97,7 @@ void WsTransport::Push(Event e) {
 }
 
 void WsTransport::Poll(SessionClient& client) {
+  lastPoll_ = Now();
   JoinFinishedClosers(/*all=*/false);
   std::deque<Event> batch;
   {
@@ -85,6 +125,11 @@ void WsTransport::Poll(SessionClient& client) {
 // stop() is synchronous (close handshake, thread join), so it runs on a helper
 // thread to keep REAPER's main thread responsive.
 void WsTransport::RetireCurrent() {
+  {
+    std::lock_guard<std::mutex> lock(keepMu_);  // no keepalive on the next connection until it is set again
+    keepWs_.reset();
+    keepText_.clear();
+  }
   if (!ws_) return;
   auto done = std::make_shared<std::atomic<bool>>(false);
   std::shared_ptr<ix::WebSocket> ws(std::move(ws_));
