@@ -107,7 +107,7 @@ Every synced object has a stable ID and a **state** (normalized text) whose SHA-
 | `tracklist` | fixed `tracklist` | ordered list of track GUIDs + folder depth | Changes on add/delete/reorder |
 | `tempo` | fixed `tempo` | tempo/time-signature markers | Global |
 | `markers` | fixed `markers` | markers and regions | Global |
-| `project` | fixed `project` | selected project settings (sample rate, timebase, etc.) | Global, rarely changed |
+| `project` | fixed `project` | selected project settings (sample rate, timebase, etc.) | Global, rarely changed. **Not implemented yet** (the server accepts the type, clients do not send it) |
 | `media` | SHA-256 | file content | Not locked; immutable blobs |
 | `render` | track GUID | rendered audio of a track for participants without its plugins (§12.5) | Implicit lock with a TTL like the global objects (M8); written only by the renderer |
 
@@ -160,12 +160,15 @@ An **op** is a state-based change of one object. State-based (full snapshot of t
 - States are stored as blobs (deduplicated by hash); `after_hash` is both the state's hash and its blob key. The state is sent inline (`after_state`) or uploaded first via `PUT /blobs/{hash}`. *(Changed in M1: the separate `after_state_ref` was dropped because states are stored uncompressed, so it always equaled `after_hash`.)*
 - A **transaction** (`tx_id`) groups ops detected in the same detection tick (e.g. moving an item between tracks changes two tracks). Undo works on whole transactions.
 
+### 5.4 What is not synchronized
+Everything inside a track's state chunk is shared except the local fields of §5.2; settings REAPER keeps for the project as a whole are shared only where an object covers them (`tempo`, `markers`, `tracklist`; `project` is not implemented). The complete list per part of a project (tracks, items and media, plug-ins, master, tempo and markers, project settings, outside the project, remote rendering), with what is local by design, not synchronized yet, or cannot be synchronized, is in [docs/sync-coverage.md](docs/sync-coverage.md). Keep it up to date when an object or a normalizer rule changes.
+
 ---
 
 ## 6. Change detection (client)
 
 1. `timer` callback on the main thread (~30 Hz) checks `GetProjectStateChangeCount`. If unchanged, return.
-2. If changed: snapshot **only objects locked by me** plus the global objects (`tracklist`, `tempo`, `markers`, `master`, `project`). Normalize, hash, compare with last known hash.
+2. If changed: snapshot **only objects locked by me** plus the global objects (`tracklist`, `tempo`, `markers`, `master`, `project` (not implemented yet)). Normalize, hash, compare with last known hash.
 3. Debounce: wait ~150 ms after the last change count increment before building ops (avoids flooding during fader drags). Coalesce per object.
 4. Changed objects → one transaction → send `op.submit`.
 5. Change on an object **not** locked by me (e.g. native undo affecting someone else's track, or a plugin changing state on its own): request the lock; if denied, **revert** the object to the server's state and show a notice.
@@ -186,7 +189,7 @@ Known noise source: some plugins change their state blob without user interactio
 ### Rules
 - **Tracks: lock on selection.** Selecting tracks (CSurf `OnTrackSelection`) requests locks for all selected tracks. Deselecting releases them after a 2 s grace period.
 - **Items** belong to their track's lock. Moving an item to another track requires both locks.
-- **Global objects** (`tempo`, `markers`, `tracklist`, `master`, `project`): optimistic, implicit locks. On detecting a local change, request the lock; the server grants it if free (held until 2 s after the last change). If denied → revert locally + notice.
+- **Global objects** (`tempo`, `markers`, `tracklist`, `master`, `project` (not implemented yet), and since M8 `render`): optimistic, implicit locks. On detecting a local change, request the lock; the server grants it if free (held until 2 s after the last change). If denied → revert locally + notice.
 - The server is the only authority. Lock requests are first-come-first-served.
 - Local edits made between request and grant are held in a pending buffer; on deny they are reverted.
 - Disconnect: heartbeat every 5 s; server releases all locks of a client after 15 s without heartbeat.
@@ -363,7 +366,7 @@ For plugins a participant does not have (licensed, other OS) and whose data cann
 - **Input hash** = sha256 over the track state **without `VOLPAN` and `MUTESOLO`**, the tempo object's hash and the server hashes of the tracks sending into it (AUXRECV GUIDs, one level deep). The render is a **pre-fader stem**, so fader, pan and mute changes need no new render: the proxy follows the real track's fader, pan and solo.
 - **Rendering** (`RenderSync`): only when not playing or recording, once the input has not changed for 3 s, and only when the track, the tempo map and the senders are *clean* in the engine (what is local is what was last applied or acknowledged; nothing unread, unsent or pending for them). One render at a time; after a failure 30 s pause for that track. The result is hashed by the media library, then written as the render object; it is not rendered again while that render is on its way to the server.
 - **REAPER render:** the project's render settings are saved, set to stems of the selected track, pre-fader (`RENDER_SETTINGS = 3 | 8192 | 16<<16`, `RENDER_DELAY` 1 s for FX that load samples), custom bounds from 0 to the project length + 2 s, 48 kHz stereo, `RENDER_FORMAT "evaw"` (REAPER's default WAV), no secondary format, not added to the project, into `<media folder>/renders/<guid>-<time>-<job>`; the file name comes from `RENDER_TARGETS`. The action 42230 (render with the most recent settings, auto-close) runs synchronously, then every setting and the track selection are put back.
-- **Proxy track** (local only): added at the end of the project, marked with `P_EXT:reacollab_proxy` (real track's GUID) and `P_EXT:reacollab_proxy_audio` (hash of the audio it plays), named "<track> [rendered]", one locked item with the rendered file. The engine, the track list, the track table and the lock-by-selection skip proxy tracks; chunk indices (sends) still count them. While a track has a proxy it is muted here; its **shared mute is the proxy's mute** (`ReaperProject::ReadAll` reports the proxy's mute in the track state, `Apply` puts the received mute on the proxy and keeps the real track muted). Unmuting the real track unmutes the proxy. A newer render that is still downloading keeps the old audio playing. Leaving the session removes the proxies and gives the real tracks their mute back.
+- **Proxy track** (local only): added at the end of the project, marked with `P_EXT:reacollab_proxy` (real track's GUID) and `P_EXT:reacollab_proxy_audio` (hash of the audio it plays), named "<track> [rendered]", one locked item with the rendered file. The engine, the track list, the track table and the lock-by-selection skip proxy tracks; chunk indices (sends) still count them. While a track has a proxy it is muted here; its **shared mute is the proxy's mute** (`ReaperProject::ReadAll` reports the proxy's mute in the track state, `Apply` puts the received mute on the proxy and keeps the real track muted). Unmuting the real track unmutes the proxy. The shared mute is also kept in memory (`ReaperProject::SharedMutes`), so a proxy deleted by hand does not send the local mute; the proxy is created again. A newer render that is still downloading keeps the old audio playing. Leaving the session removes the proxies and gives the real tracks their mute back.
 - **UI:** "Rendered audio" in the plugins window: per track "plays as audio rendered by X", "plays the last rendered audio; X renders the changes", "waiting for X to render it", "silent here: nobody online has its plug-ins", and on the renderer "you render it for Y". `ReaCollab_GetStatus` has `renders`.
 - **Deviation from the plan:** no `render.status` message: every client derives the status from the plan, the server states and the render objects.
 - Limitations: the proxy goes straight to the master, so FX on a parent folder and the track's own sends are not heard for the rendered track here; senders are followed one level deep; the whole project length is rendered for every change; REAPER's UI is blocked while a track renders (render progress window); old render files stay in `<media folder>/renders`.
@@ -424,6 +427,7 @@ reacollab/
 ├─ LICENSE
 ├─ docs/
 │  ├─ protocol.md             (detailed message schemas)
+│  ├─ sync-coverage.md        (what is synchronized and what is not)
 │  ├─ hosting-tailscale.md
 │  ├─ hosting-reverse-proxy.md
 │  └─ setup-shortcuts.md      (binding ReaCollab Undo/Redo)
@@ -451,7 +455,7 @@ reacollab/
 └─ .github/workflows/{extension.yml,server.yml,release.yml}
 ```
 
-*(M2/M3)* Actual layout of `extension/src/`: REAPER-independent logic that is unit-tested lives in `core/` (protocol types, `SessionClient`, `SyncEngine`, chunk normalizer, state formats, SHA-256); `net/` holds the IXWebSocket transport and the HTTP blob client; `plugin/` is the REAPER glue (`App`, control surface, `ReaperProject` implementing the engine's `Project` interface, script API); `ui/` the ReaImGui window. *(M7)* Plugins follow the same split: matching, transfer state machine and data-file registrations in `core/` (`plugins`, `plugin_sync`, `fxfiles`), ZIP, packing, installing and a worker thread in `net/` (`zip`, `plugin_files`), the REAPER side in `plugin/` (`plugin_host`, `fx_access`) and the window in `ui/plugins_window.cpp`. ZIP uses WDL's zlib (no miniz); the server keeps packages in `blob.Store` under `<data>/packages` (no `internal/plugin` package).
+*(M2/M3)* Actual layout of `extension/src/`: REAPER-independent logic that is unit-tested lives in `core/` (protocol types, `SessionClient`, `SyncEngine`, chunk normalizer, state formats, SHA-256); `net/` holds the IXWebSocket transport and the HTTP blob client; `plugin/` is the REAPER glue (`App`, control surface, `ReaperProject` implementing the engine's `Project` interface, script API); `ui/` the ReaImGui window. *(M7)* Plugins follow the same split: matching, transfer state machine and data-file registrations in `core/` (`plugins`, `plugin_sync`, `fxfiles`), ZIP, packing, installing and a worker thread in `net/` (`zip`, `plugin_files`), the REAPER side in `plugin/` (`plugin_host`, `fx_access`) and the window in `ui/plugins_window.cpp`. ZIP uses WDL's zlib (no miniz); the server keeps packages in `blob.Store` under `<data>/packages` (no `internal/plugin` package). *(M8)* Remote rendering: planning and the render loop in `core/` (`render`, `render_sync`), the REAPER renderer and proxy tracks in `plugin/` (`render_host`, `proxy_tracks`), the status in `ui/plugins_window.cpp`.
 
 ### Threading model (extension)
 - **Net thread:** owns WebSocket/HTTP; never calls REAPER API.
@@ -528,10 +532,10 @@ ReaPack index, release workflow, Docker image, docs (`hosting-tailscale.md`, `ho
 | `SetTrackStateChunk` on tracks with heavy FX can cause audio glitches or be slow | Only apply on stop (default defer mode); measure; consider finer-grained updates later (e.g. per-item via item chunks) |
 | Plugins mutating their state without user action → noise ops | Only scan locked objects; debounce; ignore list |
 | Tempo changes move items on other tracks (time-based timebase) | Treat tempo edits as global tx; document; test with different timebases |
-| Sample rate / project settings differ between users | Sync `project` object; warn on audio device sample-rate mismatch |
-| REAPER version differences in chunk format | Send REAPER version in `hello`; warn on major mismatch |
+| Sample rate / project settings differ between users | Sync `project` object; warn on audio device sample-rate mismatch. *Open:* neither is implemented; project settings are listed as not synced in [docs/sync-coverage.md](docs/sync-coverage.md) |
+| REAPER version differences in chunk format | Send REAPER version in `hello`; warn on major mismatch. *Open:* the version is sent and logged by the server, there is no warning yet |
 | Large projects → slow initial join | Parallel downloads, progress UI, resumable transfers |
-| GUID duplicates (e.g. imported track templates) | Detect duplicate GUIDs on session start; regenerate locally before upload |
+| GUID duplicates (e.g. imported track templates) | Detect duplicate GUIDs on session start; regenerate locally before upload. *Open:* not implemented |
 | Rewriting paths in binary plugin states corrupts them | Only rewrite text, or known formats via adapters; read back and warn after apply; fall back to remote rendering (§12.4) |
 | Rendering blocks the renderer's UI or is slow for long projects | Render only when idle and after a delay; measure; later render only the changed time range (§12.5) |
 

@@ -162,8 +162,13 @@ std::map<std::string, LocalObject> ReaperProject::ReadAll() {
     incomplete = false;
     std::string st = chunk::Normalize(ReadChunk(tracks[i]), chunk::Kind::Track, indexToGuid, pathToRef);
     st = AttachFxFiles(tracks[i], std::move(st), incomplete);
-    if (auto p = proxies.find(guids[i]); p != proxies.end())
-      st = render::WithMute(st, GetMediaTrackInfo_Value(p->second, "B_MUTE") != 0);
+    if (auto p = proxies.find(guids[i]); p != proxies.end()) {
+      const bool mute = GetMediaTrackInfo_Value(p->second, "B_MUTE") != 0;
+      sharedMute_[guids[i]] = mute;
+      st = render::WithMute(st, mute);
+    } else if (auto m = sharedMute_.find(guids[i]); m != sharedMute_.end()) {
+      st = render::WithMute(st, m->second);  // its proxy was deleted; it comes back
+    }
     out[ref.Key()] = {ref, std::move(st), incomplete};
     list.push_back({guids[i], int(GetMediaTrackInfo_Value(tracks[i], "I_FOLDERDEPTH"))});
   }
@@ -297,8 +302,11 @@ void ReaperProject::Apply(const std::vector<Change>& changes) {
     SetTrackStateChunk(tr, raw.c_str(), false);
     LinkFxFiles(tr, c.object, *c.state);
     // Played by its proxy here: the shared mute goes to the proxy, the track stays muted.
-    if (auto p = proxies.find(c.object.id); p != proxies.end()) {
-      SetMediaTrackInfo_Value(p->second, "B_MUTE", render::Muted(*c.state).value_or(false) ? 1 : 0);
+    const auto p = proxies.find(c.object.id);
+    if (p != proxies.end() || sharedMute_.count(c.object.id)) {
+      const bool mute = render::Muted(*c.state).value_or(false);
+      sharedMute_[c.object.id] = mute;
+      if (p != proxies.end()) SetMediaTrackInfo_Value(p->second, "B_MUTE", mute ? 1 : 0);
       SetMediaTrackInfo_Value(tr, "B_MUTE", 1);
     }
   }

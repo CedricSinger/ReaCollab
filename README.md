@@ -2,7 +2,7 @@
 
 Real-time collaboration for [REAPER](https://www.reaper.fm/): several people work remotely on the same REAPER project, and changes sync live.
 
-> **Status:** early development. Project changes sync live between participants (M3): tracks, items, FX, envelopes, sends, the track list, tempo map and markers. Changes from others wait while you play or record (M4). Audio files are transferred (M5). Good for testing, not for real sessions yet. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and roadmap.
+> **Status:** early development. Project changes sync live between participants (M3): tracks, items, FX, envelopes, sends, the track list, tempo map and markers. Changes from others wait while you play or record (M4). Audio files are transferred (M5). Shared history with per-person undo (M6), plug-in exchange and plug-in data files (M7), and rendered audio for plug-ins someone does not have (M8). What is not synchronized: [docs/sync-coverage.md](docs/sync-coverage.md). Not tested in REAPER itself yet; good for testing, not for real sessions yet. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and roadmap.
 
 ## Components
 
@@ -36,21 +36,25 @@ The network test (`reacollab_net_test`) is skipped unless a server is running an
 3. **Everyone else:** open a **new, empty project tab**, then connect with the same session name and password (without ticking "Create session"). Joining replaces the tracks, tempo map and markers of the open project with the session's. Audio files are downloaded into the **Media folder** (default: `ReaCollab` in REAPER's resource folder); until a file is there its items show as offline. Save the project wherever you like.
 4. Selecting a track locks it for you; the others see it as "being edited by" you. Deselected tracks are released after 2 seconds. Editing a track nobody holds (e.g. a fader in the mixer) locks it briefly as well. If you change a track someone else is editing, your change is undone and you get a notice.
 5. While you play or record, other people's changes wait and are applied when you stop (the window shows how many are waiting). Your own changes are sent right away. You can change this under **Hold others' changes**.
-
 6. Recorded and newly imported audio is uploaded automatically after recording stops; the others get it the same way.
 7. **Undo:** in a session, use **ReaCollab: Undo** and **ReaCollab: Redo** instead of REAPER's undo. Bind them to Ctrl+Z / Ctrl+Shift+Z (Cmd on macOS) in the Actions list. They undo only your own changes, for everyone; if someone changed the same track since, the undo is refused with a notice that says who. Outside of a session they are REAPER's normal undo/redo. REAPER's own undo still works, but in a session its result is treated as a new change.
 8. **History:** **ReaCollab: Show history** (or **History** in the session window) lists every change of the session: when, who, what and which tracks. **Restore** puts the whole project back to the state right after an entry; every changed track must be free for that, and the restore can itself be undone.
-
 9. **Plugins:** **ReaCollab: Show plugins** (or **Plugins** in the session window) lists the plug-ins the project uses that are not installed on your machine, and who has them. **Ask** sends that person a request; they see the plug-in's files, can add presets or data files, and choose **Send** or **Decline**. You then get **Install** / **Discard**. Installed plug-ins go to the per-user plug-in folders (changeable under **Folders and limits**, JSFX into REAPER's `Effects` folder); nothing that exists is replaced, and ReaCollab starts REAPER's scan for new plug-ins. Only plug-ins for your operating system and processor can be requested. Only pass on plug-ins whose license allows it (free and open-source ones): ReaCollab does not check licenses, and a plug-in is a program that runs with your rights. You are asked to confirm this once.
 10. **Plugin files:** samplers and convolution reverbs load files by path. In the plugins window, under **Plugin files**, select the track, open the FX and **Share** the file (**Find files** lists the paths in the plug-in's state; **Add a file…** picks any file). The file is sent with the track; the others get it in their **plugin data folder** (default `plugin-data` in the media folder) and their plug-in is pointed there, also on another operating system. This works for ReaSamplOmatic5000 and for VST, VST3 and CLAP plug-ins that store the path as text (or as JUCE XML); if a plug-in does not accept the new path, a notice says so.
 11. **Rendered audio:** for a track whose plug-ins you do not have (for example a licensed instrument), someone who has them renders the track in the background and you hear that audio on a local track "<name> [rendered]" at the end of your project; the real track is muted for you. You keep editing the real track as usual (MIDI notes, items, fader, mute): the plug-in's settings stay intact, and a few seconds after a change the renderer's machine renders it again and you get the new audio. The plugins window shows the state under **Rendered audio**. Rendering waits until the renderer stops playback and briefly shows REAPER's render window on their machine.
 
 Server, session, name and media folder are remembered; the password is not.
 
-Current limitations:
-- File paths inside plugins are only transferred for registered files (see 10); the media of subprojects is not transferred.
-- Plug-ins are not transferred automatically. A track with plug-ins you do not have plays as rendered audio only while someone who has them is online; FX on its parent folder and its sends are not heard on the rendered track.
-- The project's base time signature (Project Settings) is not synced; tempo/time signature markers are.
+### What is not synchronized
+
+ReaCollab shares tracks (with items, MIDI, envelopes, FX and plug-in states, sends), the master track, track order and folders, the tempo map and markers. The most important things it does **not** share:
+
+- **Project settings** (Project Settings dialog and other project-wide options): sample rate, default pan law, default pitch shift mode, item mix behavior, timebase, base time signature, track group names, project notes, render settings, project-level script data. Agree on them before you start; settings such as pan law and pitch shift mode can change the sound.
+- **Your own view and machine:** selection, zoom, time selection, track heights, folder collapse, FX windows, record arm and inputs, monitoring, hardware outputs, audio and MIDI devices, REAPER's preferences.
+- **Plug-ins and licenses:** plug-ins are only sent when you ask for them and the owner agrees; licenses never. Files a plug-in loads (samples, impulse responses) only when registered (see 10); installed sample libraries not at all. Tracks with plug-ins you do not have play as rendered audio while someone who has them is online (see 11); FX on their parent folder and their sends are not heard then.
+- **Some media:** files that do not exist on the sender's machine, and the media used inside subprojects.
+
+Some things that look personal are shared because REAPER keeps them in the track, e.g. hiding a track in the Track Manager or setting a track's automation mode. The full list, part by part: [docs/sync-coverage.md](docs/sync-coverage.md).
 
 ### Script API
 
@@ -60,7 +64,7 @@ The extension registers ReaScript functions (Lua, EEL, Python):
 |---|---|
 | `ReaCollab_Connect(server, session, userName, password, create)` | `""` on success, otherwise an error message |
 | `ReaCollab_Disconnect()` | nothing |
-| `ReaCollab_GetStatus()` | `connected` (bool), status JSON (state, session, seq, users, locks, notices, `sync`: phase, status, pending changes, whether changes are held back, defer mode; `media`: folder, transfers, progress; `history`: loaded entries, what Undo/Redo would revert, a running undo/redo/restore; `plugins`: number of installed plug-ins, missing plug-ins with their owners, transfers) |
+| `ReaCollab_GetStatus()` | `connected` (bool), status JSON (state, session, seq, users, locks, notices, `sync`: phase, status, pending changes, whether changes are held back, defer mode; `media`: folder, transfers, progress; `history`: loaded entries, what Undo/Redo would revert, a running undo/redo/restore; `plugins`: number of installed plug-ins, missing plug-ins with their owners, transfers; `renders`: per track that needs rendered audio its status, renderer, who needs it and the plug-ins missing here) |
 
 ### Server
 

@@ -10,6 +10,8 @@
 - Plugins window: **Rendered audio** with the state per track; `ReaCollab_GetStatus` reports `renders`. The planned `render.status` message is not needed.
 - Server: accepts and deletes `render` objects.
 - Tests: render objects, planning, input hash, mute handling, the render loop with a fake host (`reacollab_tests`); engine and history handling of render transactions; the network test lets a client without an instrument edit MIDI and receive the new render from the client that has it, with the plug-in state intact.
+- Deleting a `[rendered]` track by hand does not send the real track's local mute; the proxy is created again.
+- Docs: [docs/sync-coverage.md](docs/sync-coverage.md) lists what is synchronized and what is not (local by design, not synchronized yet, cannot be synchronized); the README summarizes it. Corrected the docs where the planned `project` object (project settings), the duplicate-GUID check and the REAPER version warning were described as if they existed.
 - Not yet verified in REAPER itself (see the list in ARCHITECTURE.md §12.5).
 
 ### M7 – Plugins

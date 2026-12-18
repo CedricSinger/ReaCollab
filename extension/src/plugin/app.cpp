@@ -276,6 +276,11 @@ std::string App::ObjectName(const proto::ObjectRef& o) const {
   if (o.type == "tempo") return "Tempo map";
   if (o.type == "markers") return "Markers";
   if (o.type == "project") return "Project settings";
+  if (o.type == "render") {
+    for (const auto& t : tracks_)
+      if (t.guid == o.id) return "Rendered audio of track " + std::to_string(t.index);
+    return "Rendered audio";
+  }
   return o.Key();
 }
 

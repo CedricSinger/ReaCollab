@@ -78,12 +78,6 @@ void SetIfDifferent(MediaTrack* tr, const char* key, double v) {
   if (Differs(GetMediaTrackInfo_Value(tr, key), v)) SetMediaTrackInfo_Value(tr, key, v);
 }
 
-void RemoveProxy(const std::string& originalGuid, MediaTrack* p) {
-  if (MediaTrack* tr = fx::TrackByGuid(originalGuid))
-    SetMediaTrackInfo_Value(tr, "B_MUTE", GetMediaTrackInfo_Value(p, "B_MUTE"));
-  DeleteTrack(p);
-}
-
 }  // namespace
 
 void ReaperRenderHost::RenderTrack(const std::string& job, const std::string& trackGuid) {
@@ -159,6 +153,16 @@ void ReaperRenderHost::SetRender(const std::string& trackGuid, const std::option
   project_.SetRender(trackGuid, state);
 }
 
+// Gives the real track its shared mute back and deletes its proxy (if it still exists).
+void ReaperRenderHost::Unproxy(const std::string& originalGuid, MediaTrack* p) {
+  const auto& shared = project_.SharedMutes();
+  const auto m = shared.find(originalGuid);
+  const bool mute = p ? GetMediaTrackInfo_Value(p, "B_MUTE") != 0 : m != shared.end() && m->second;
+  if (MediaTrack* tr = fx::TrackByGuid(originalGuid)) SetMediaTrackInfo_Value(tr, "B_MUTE", mute ? 1 : 0);
+  if (p) DeleteTrack(p);
+  project_.ReleaseMute(originalGuid);
+}
+
 void ReaperRenderHost::ShowRenders(const std::vector<render::TrackPlan>& missingHere) {
   std::map<std::string, const render::Render*> want;
   for (const auto& tp : missingHere)
@@ -172,8 +176,16 @@ void ReaperRenderHost::ShowRenders(const std::vector<render::TrackPlan>& missing
       ++it;
       continue;
     }
-    RemoveProxy(it->first, it->second);
+    Unproxy(it->first, it->second);
     it = proxies.erase(it);
+    changed = true;
+  }
+  // Tracks whose proxy was deleted by hand and that need none any more.
+  std::vector<std::string> stale;
+  for (const auto& [guid, mute] : project_.SharedMutes())
+    if (!proxies.count(guid) && (!want.count(guid) || !fx::TrackByGuid(guid))) stale.push_back(guid);
+  for (const auto& guid : stale) {
+    Unproxy(guid, nullptr);
     changed = true;
   }
 
@@ -189,13 +201,19 @@ void ReaperRenderHost::ShowRenders(const std::vector<render::TrackPlan>& missing
       p = GetTrack(nullptr, CountTracks(nullptr) - 1);
       if (!p) continue;
       proxy::SetExt(p, proxy::kOriginalKey, guid);
-      SetMediaTrackInfo_Value(p, "B_MUTE", GetMediaTrackInfo_Value(tr, "B_MUTE"));
+      // A proxy deleted by hand comes back with the remembered shared mute.
+      const auto& shared = project_.SharedMutes();
+      const auto m = shared.find(guid);
+      const bool mute = m != shared.end() ? m->second : GetMediaTrackInfo_Value(tr, "B_MUTE") != 0;
+      SetMediaTrackInfo_Value(p, "B_MUTE", mute ? 1 : 0);
+      project_.SetSharedMute(guid, mute);
       SetMediaTrackInfo_Value(tr, "B_MUTE", 1);
       changed = true;
     }
     // Unmuting the real track (muted here while it has a proxy) unmutes the track for everyone.
     if (GetMediaTrackInfo_Value(tr, "B_MUTE") == 0) {
       SetIfDifferent(p, "B_MUTE", 0);
+      project_.SetSharedMute(guid, false);
       SetMediaTrackInfo_Value(tr, "B_MUTE", 1);
     }
     // The render is pre-fader: the proxy follows the real track's fader and solo.
@@ -238,9 +256,13 @@ void ReaperRenderHost::ShowRenders(const std::vector<render::TrackPlan>& missing
 
 void ReaperRenderHost::RemoveProxies() {
   const auto proxies = proxy::All();
-  if (proxies.empty()) return;
+  std::vector<std::string> rest;
+  for (const auto& [guid, mute] : project_.SharedMutes())
+    if (!proxies.count(guid)) rest.push_back(guid);
+  if (proxies.empty() && rest.empty()) return;
   PreventUIRefresh(1);
-  for (const auto& [guid, p] : proxies) RemoveProxy(guid, p);
+  for (const auto& [guid, p] : proxies) Unproxy(guid, p);
+  for (const auto& guid : rest) Unproxy(guid, nullptr);
   PreventUIRefresh(-1);
   TrackList_AdjustWindows(false);
   UpdateArrange();

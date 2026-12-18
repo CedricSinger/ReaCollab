@@ -66,7 +66,7 @@ Codes: `bad_request`, `unsupported_version`, `auth_failed`, `session_not_found`,
 | `type` | `id` | |
 |---|---|---|
 | `track` | track GUID, e.g. `{0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0}` | |
-| `master`, `tracklist`, `tempo`, `markers`, `project` | same as the type | global, cannot be deleted |
+| `master`, `tracklist`, `tempo`, `markers`, `project` | same as the type | global, cannot be deleted; `project` is accepted but not sent by clients yet |
 | `render` | track GUID | rendered audio of that track (M8); may be deleted |
 
 An object reference is `{"type": "track", "id": "{…}"}`.

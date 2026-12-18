@@ -32,6 +32,7 @@ class ReaperRenderHost : public RenderHost {
 
  private:
   std::string Render(const std::string& job, const std::string& trackGuid, double& length);
+  void Unproxy(const std::string& originalGuid, MediaTrack* proxy);
 
   ReaperProject& project_;
   net::MediaLibrary& media_;
