@@ -305,6 +305,7 @@ std::string App::Connect(const Settings& s) {
   p.userName = s.userName;
   p.password = s.password;
   p.create = s.create;
+  if (s.create) p.createPassword = s.createPassword;
   p.clientVersion = std::string(Version());
   p.reaperVersion = GetAppVersion();
   projectDirty_ = true;

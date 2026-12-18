@@ -36,6 +36,7 @@ struct Settings {
   std::string userName;
   std::string password;
   bool create = false;
+  std::string createPassword;  // the server's REACOLLAB_CREATE_PASSWORD, if it sets one (not persisted)
   std::string mediaFolder;  // downloads and the hash cache
   // Plug-ins (§12): files registered for plug-ins go to the plugin data folder; packages are
   // installed into installFolders (format -> folder) unless larger than maxPackageMB.

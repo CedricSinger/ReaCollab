@@ -66,6 +66,7 @@ class SessionWindow {
   std::array<char, 128> session_{};
   std::array<char, 128> userName_{};
   std::array<char, 128> password_{};
+  std::array<char, 128> createPassword_{};
   std::array<char, 1024> mediaFolder_{};
   bool create_ = false;
   std::string formError_;
