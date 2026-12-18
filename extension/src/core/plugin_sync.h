@@ -57,7 +57,11 @@ class PluginHost {
   virtual void DownloadPackage(const std::string& hash) = 0;                           // -> OnPackageDownloaded
   virtual void Install(const std::string& job, const std::string& path, const proto::PluginPackage& p) = 0;  // -> OnInstalled
   virtual void RemovePackage(const std::string& path) = 0;
-  virtual void Rescan() = 0;  // after an install; the host builds the manifest again
+  // After installing `plugin`: make REAPER see it and build the manifest again.
+  virtual void Rescan(const proto::PluginEntry& plugin) = 0;
+  // After an install: load the plugin on the tracks that use it (REAPER keeps an FX that was
+  // missing offline until its track is set again).
+  virtual void ReloadTracksUsing(const proto::PluginEntry& /*plugin*/) {}
 };
 
 enum class TransferState {
@@ -79,6 +83,12 @@ enum class TransferState {
 };
 
 const char* ToString(TransferState s);
+
+// Still under way (not installed, failed, declined or done).
+bool TransferActive(TransferState s);
+
+// "512 bytes", "40 KB", "3.2 MB", "1.5 GB".
+std::string FormatSize(uint64_t bytes);
 
 struct Transfer {
   std::string id;     // request id

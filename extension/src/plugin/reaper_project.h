@@ -38,6 +38,10 @@ class ReaperProject : public Project {
   void SetSharedMute(const std::string& trackGuid, bool mute) { sharedMute_[trackGuid] = mute; }
   void ReleaseMute(const std::string& trackGuid) { sharedMute_.erase(trackGuid); }
 
+  // Sets the tracks that use the plugin again, so that REAPER loads an FX that was offline
+  // (missing when the track was loaded) now that the plugin is installed.
+  void ReloadTracksUsing(const proto::PluginEntry& plugin);
+
  private:
   std::string ReadChunk(MediaTrack* tr);
   void ApplyTrackList(const std::string& state);

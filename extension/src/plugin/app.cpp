@@ -125,6 +125,7 @@ App::App()
   engine_.SetMedia(&media_);
   engine_.SetStatesObserver([this](const std::map<std::string, LocalObject>& s) { plugins_.SetProjectStates(s); });
   pluginHost_.SetSync(&plugins_);
+  pluginHost_.SetReload([this](const proto::PluginEntry& p) { project_.ReloadTracksUsing(p); });
   renderHost_.SetSync(&renders_);
 }
 
@@ -287,6 +288,9 @@ std::string App::ObjectName(const proto::ObjectRef& o) const {
 std::string App::Connect(const Settings& s) {
   const auto url = NormalizeServerUrl(s.server);
   if (!url) return "Enter the server address, e.g. homeserver:8740";
+  // IXWebSocket is built without TLS for now (CMakeLists.txt): say so instead of failing later.
+  if (url->ws.rfind("wss://", 0) == 0)
+    return "Encrypted connections (wss://, https://) are not supported yet. Use ws:// over Tailscale or another VPN.";
   if (s.session.empty()) return "Enter a session name";
   if (s.userName.empty()) return "Enter your name";
   if (s.password.empty()) return "Enter the session password";

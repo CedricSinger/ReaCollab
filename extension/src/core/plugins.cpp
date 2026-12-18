@@ -58,6 +58,8 @@ std::string NormalizeJs(std::string_view p) {
 
 }  // namespace
 
+std::string JsKey(std::string_view path) { return NormalizeJs(path); }
+
 std::string FxUse::Display() const { return format + (instrument ? "i" : "") + ": " + name; }
 
 ParsedName ParseName(std::string_view n) {

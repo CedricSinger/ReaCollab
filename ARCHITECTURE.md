@@ -193,6 +193,7 @@ Known noise source: some plugins change their state blob without user interactio
 - The server is the only authority. Lock requests are first-come-first-served.
 - Local edits made between request and grant are held in a pending buffer; on deny they are reverted.
 - Disconnect: heartbeat every 5 s; server releases all locks of a client after 15 s without heartbeat.
+  *(REAPER test)* REAPER does not call extension timers while some modal dialogs are open (seen with its "New Version Notification"), and rendering blocks the main thread. The main thread's pings stopped and the server dropped the session while REAPER still showed "In sync". The WebSocket transport therefore has a keepalive thread: once the session is up (after `welcome`) it sends a `ping` whenever nothing was sent for 5 s, as long as the main thread polled within the last 180 s. A REAPER that really hangs still loses its session and locks after 180 s + 15 s.
 - Implicit locks are requested with `ttl_ms` (2000); the server expires them unless a commit on the object renews them. Multi-object locks (item moves) use `atomic: true`. *(M1)*
 - The selection is read on the main thread from the timer: on every CSurf notification (`OnTrackSelection`, `SetSurfaceSelected`, `SetTrackListChange`) and additionally polled every 250 ms, because not every selection change reaches the CSurf. A track that is selected but locked by someone else gets a notice ("locked by …"); if its lock is freed while it is still selected, the client requests it automatically. Re-selecting a track within the grace period cancels the pending release. *(M2)*
 - ReaCollab does not block editing of foreign-locked tracks; since M3 such edits are reverted right after they are detected (with a notice), see §6. *(M2, M3)*
@@ -249,7 +250,7 @@ Lock state is shown in the ReaImGui panel (list of tracks with owner name/color)
 - **Server rule:** `reverts_op_id` must name an op of the same author on the same object, so a client cannot undo someone else's change.
 - **Restore:** `state.request` returns every object's hash right after seq X; objects that differ are put back (tracks that did not exist are deleted, deleted ones created). Global objects are never deleted.
 - The history window (ReaImGui, own window in the same context) lists the newest 500 entries: time, person, change (undone steps marked), objects; undo/redo buttons; **Restore** per entry with a confirmation dialog.
-- Verify in REAPER: whether `InsertTrackAtIndex` / `DeleteTrack` while applying create REAPER undo points (they would show up in `Undo_CanUndo2` as labels of the next own change), and how the labels look for common actions.
+- Verified in REAPER 7.39 (Windows, two instances): applying remote changes, including created tracks on join, leaves no REAPER undo point (`Undo_CanUndo2` is empty afterwards). Labels are REAPER's undo descriptions, e.g. "Recorded media"; the label of the first transaction after publishing is whatever was last on REAPER's undo stack ("Add FX: …"). Undo, redo, a refused undo (with the notice naming the other person), a refused restore (track held by someone) and a restore (deleting a recorded item and shortening another) worked as described.
 
 ---
 
@@ -330,13 +331,13 @@ Plugins such as samplers or convolution reverbs keep the path of a data file in 
 - **Plugin data files, deviation from the plan above:** the plugin state is synced unchanged, not with references in it. The registrations (`P_EXT:reacollab_fxfiles`) travel as one line `RCFXFILES v1;{fx}|hash|name|path;…` at the end of the normalized track state (the normalizer drops the P_EXT line from `<EXT`, denormalize drops `RCFXFILES`); their hashes go into `media_refs`, so the files use the M5 pipeline. The receiver downloads them to `<plugin data folder>/<sha256>/<name>` (default `<media folder>/plugin-data`), applies the track and then replaces the sender's path by its own **through the FX API**: `vst_chunk` / `clap_chunk` (base64) with `fxfiles::RewritePath` (UTF-8, UTF-16LE, JSON/XML-escaped text, JUCE `VC2!` binary XML), or `FILEx` + `DONE` for ReaSamplOmatic5000. It reads the state back and reports a notice on the track when the path did not stick, then stores its local paths in its own P_EXT. The engine's local base absorbs the per-machine difference (no echo). Until a file is downloaded the sender's path stays; the track is applied again when the file arrives.
 - **"Plugin files…"** is part of the plugins window: the FX of the selected track, their registered files, **Find files** (existing file paths found in the FX state) and **Add a file…**; a registered path that is no longer in the state is marked. FX whose state cannot be changed (JSFX, AU, DX, LV2) say so. A registration is written once the file is hashed; the hash is refreshed on every scan, so a changed file is sent again.
 - Not handled: FX inside containers (only the chain and input FX are addressed for rewriting), JSFX file paths, compressed or encrypted plugin states.
-- Verify in REAPER:
-  - the `ident` format of `EnumInstalledFX` per format (file name, full path, `<id` suffix) and that the found files are the right ones;
-  - that `P_EXT:reacollab_fxfiles` appears in the track chunk's `<EXT` block (and that setting an empty value removes it), and that the FXID survives `SetTrackStateChunk`;
-  - the layout of `vst_chunk` for VST3 and of `clap_chunk`, and that a rewritten path is loaded by the plugin when set through `TrackFX_SetNamedConfigParm`;
-  - ReaSamplOmatic5000 `FILE0`… / `DONE` on all platforms;
-  - the name of the rescan action, the config keys of REAPER's plugin paths, and that the default install folders are scanned by REAPER;
-  - that the plugins window does not slow down REAPER with many FX on the selected track.
+- Verified in REAPER 7.39 (Windows):
+  - `EnumInstalledFX` idents: VST2 the full path of the `.dll`, VST3 the full path of the binary inside the bundle (`…\Foo.vst3\Contents\x86_64-win\Foo.vst3`), JS the path below `Effects` without the default extension (`analysis/gfxanalyzer`).
+  - `P_EXT:reacollab_fxfiles` appears in the `<EXT` block, an empty value removes it, and the FXID survives `SetTrackStateChunk`.
+  - ReaSamplOmatic5000 `FILE0` / `DONE` on Windows: the receiver's sampler points at its own copy in the plugin data folder.
+  - A request, offer and install of a JSFX through the plugins window. Two findings, fixed: REAPER before 7.42 cannot re-read its JSFX list (`EnumInstalledFX(-1)`), so the manifest also lists JSFX found in the `Effects` folder (`net::FindJsEffects`); and an FX that was missing when its track was loaded stays offline until the track is set again, so after an install the tracks using the plug-in are set again with their own chunk (no change is sent; the FX keeps its state). Until REAPER restarts it names such a JSFX by its path.
+  - REAPER 7.39 has no "scan for new plug-ins" action in the main section; for VST/VST3/CLAP the user gets the notice to rescan in the preferences.
+- Still to verify: the layout of `vst_chunk` (VST3) and `clap_chunk` and path rewriting for third-party plug-ins; installing a VST3/CLAP and whether a rescan brings offline FX back; macOS and Linux; the plugins window with many FX on the selected track.
 
 ### 12.5 Remote rendering (one-sided freeze)
 For plugins a participant does not have (licensed, other OS) and whose data cannot be rewritten. Replaces the earlier "ask owner to freeze": only the side without the plugin gets audio, the others keep working with the real plugin, and the side without it can still edit the track.
@@ -370,13 +371,8 @@ For plugins a participant does not have (licensed, other OS) and whose data cann
 - **UI:** "Rendered audio" in the plugins window: per track "plays as audio rendered by X", "plays the last rendered audio; X renders the changes", "waiting for X to render it", "silent here: nobody online has its plug-ins", and on the renderer "you render it for Y". `ReaCollab_GetStatus` has `renders`.
 - **Deviation from the plan:** no `render.status` message: every client derives the status from the plan, the server states and the render objects.
 - Limitations: the proxy goes straight to the master, so FX on a parent folder and the track's own sends are not heard for the rendered track here; senders are followed one level deep; the whole project length is rendered for every change; REAPER's UI is blocked while a track renders (render progress window); old render files stay in `<media folder>/renders`.
-- Verify in REAPER:
-  - `RENDER_SETTINGS = 3` renders a stem of only the selected track, `&8192` makes it pre-fader (after FX, including receives), and a muted track still renders;
-  - action 42230 renders synchronously without a dialog, does not ask to overwrite, and `RENDER_TARGETS` names the file it writes;
-  - `RENDER_FORMAT "evaw"` and `RENDER_FORMAT2 ""` work and all settings are restored afterwards (also in the `.rpp`);
-  - an offline (missing) plugin's state survives `GetTrackStateChunk`/`SetTrackStateChunk` unchanged on the side without it;
-  - the proxy: items from `PCM_Source_CreateFromFile` play, `P_EXT` survives save/load, the local mute does not leak into the shared state, and solo on the real track soloes the proxy;
-  - how long rendering blocks the UI for a long project.
+- Verified in REAPER 7.39 (Windows, two instances): the renderer writes a 48 kHz stereo WAV of the project length + 2 s with the track's audio (checked in the file); action 42230 runs without a dialog; every render setting is the same afterwards; the missing JSFX's state is unchanged on the side without it, also after that side edits MIDI on the track; a MIDI edit there is rendered again and arrives after about 7 s (55 s for a 30 s project with a deliberately slow JSFX); the proxy follows the shared mute, the real track's local mute is not shared, leaving removes the proxies and unmutes; a project saved with a proxy and opened again keeps it as a proxy (`P_EXT` survives), joining again keeps exactly one proxy and the others see no extra track; once the plug-in is installed the proxy goes away. Rendering blocked the renderer's main thread for at most 5.4 s in that test (the keepalive covers longer blocks, §7).
+- Still to verify: solo on the real track, playback of the proxy on a real audio device, very long projects, macOS and Linux.
 
 ### 12.6 Version mismatch
 If both have the plugin but versions differ, show a warning on the affected tracks.
@@ -461,6 +457,7 @@ reacollab/
 - **Net thread:** owns WebSocket/HTTP; never calls REAPER API.
 - **Main thread (`timer` callback):** drains the inbound queue, calls REAPER API, runs change detection, pushes to the outbound queue.
 - Communication only via thread-safe queues.
+- **Keepalive thread** (in `net/ws_transport`): sends the heartbeat while the main thread is blocked (§7); it only reads two timestamps and calls IXWebSocket's thread-safe `sendText`.
 
 ---
 
@@ -537,7 +534,8 @@ ReaPack index, release workflow, Docker image, docs (`hosting-tailscale.md`, `ho
 | Large projects → slow initial join | Parallel downloads, progress UI, resumable transfers |
 | GUID duplicates (e.g. imported track templates) | Detect duplicate GUIDs on session start; regenerate locally before upload. *Open:* not implemented |
 | Rewriting paths in binary plugin states corrupts them | Only rewrite text, or known formats via adapters; read back and warn after apply; fall back to remote rendering (§12.4) |
-| Rendering blocks the renderer's UI or is slow for long projects | Render only when idle and after a delay; measure; later render only the changed time range (§12.5) |
+| Rendering blocks the renderer's UI or is slow for long projects | Render only when idle and after a delay; measure; later render only the changed time range (§12.5). Measured: at most 5.4 s for a 30 s project with a slow JSFX; the keepalive thread keeps the session meanwhile (§7) |
+| REAPER behavior that looks like a sync problem | Found in the REAPER test, no change needed: REAPER sets media offline while it is not the active application (preference), so the source length reads 0 then; after recording REAPER asks whether to keep the files and only then are they hashed and sent; a project with a missing plug-in shows REAPER's "Project Load Warning" |
 
 **Open decisions:** final project name; license confirmation; whether the server should also offer a minimal web dashboard (session list, history) later.
 

@@ -115,7 +115,10 @@ void SessionWindow::DrawMissingPlugins() {
     for (const auto& o : m.owners) {
       ImGui::PushID(ctx_, o.userId.c_str());
       const bool usable = o.online && o.incompatible.empty();
-      ImGui::BeginDisabled(ctx_, !usable);
+      bool asked = false;  // a request to this person for this plugin is under way
+      for (const auto& t : sync.Transfers())
+        if (t.mine && t.peer == o.userId && t.plugin == o.entry && TransferActive(t.state)) asked = true;
+      ImGui::BeginDisabled(ctx_, !usable || asked);
       if (ImGui::SmallButton(ctx_, ("Ask " + client.UserName(o.userId)).c_str())) {
         const plugins::FxUse fx = m.fx;
         const std::string owner = o.userId;
@@ -124,7 +127,10 @@ void SessionWindow::DrawMissingPlugins() {
         });
       }
       ImGui::EndDisabled(ctx_);
-      if (!o.incompatible.empty()) {
+      if (asked) {
+        ImGui::SameLine(ctx_);
+        ImGui::TextDisabled(ctx_, "(asked; see Requests below)");
+      } else if (!o.incompatible.empty()) {
         ImGui::SameLine(ctx_);
         ImGui::TextDisabled(ctx_, ("(" + o.incompatible + ")").c_str());
       } else if (!o.online) {
@@ -254,7 +260,7 @@ void SessionWindow::DrawTransfers() {
       ImGui::Unindent(ctx_);
     } else if (t.state == TransferState::Offered) {
       ImGui::Indent(ctx_);
-      std::string info = t.package.format + ", " + std::to_string((t.package.size + (1 << 20) - 1) >> 20) + " MB";
+      std::string info = t.package.format + ", " + FormatSize(t.package.size);
       if (!t.package.version.empty()) info += ", version " + t.package.version;
       ImGui::TextDisabled(ctx_, info.c_str());
       if (ImGui::Button(ctx_, "Install")) Later([this, id] {

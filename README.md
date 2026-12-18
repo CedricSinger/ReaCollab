@@ -2,7 +2,7 @@
 
 Real-time collaboration for [REAPER](https://www.reaper.fm/): several people work remotely on the same REAPER project, and changes sync live.
 
-> **Status:** early development. Project changes sync live between participants (M3): tracks, items, FX, envelopes, sends, the track list, tempo map and markers. Changes from others wait while you play or record (M4). Audio files are transferred (M5). Shared history with per-person undo (M6), plug-in exchange and plug-in data files (M7), and rendered audio for plug-ins someone does not have (M8). What is not synchronized: [docs/sync-coverage.md](docs/sync-coverage.md). Not tested in REAPER itself yet; good for testing, not for real sessions yet. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and roadmap.
+> **Status:** early development. Project changes sync live between participants (M3): tracks, items, FX, envelopes, sends, the track list, tempo map and markers. Changes from others wait while you play or record (M4). Audio files are transferred (M5). Shared history with per-person undo (M6), plug-in exchange and plug-in data files (M7), and rendered audio for plug-ins someone does not have (M8). What is not synchronized: [docs/sync-coverage.md](docs/sync-coverage.md). Tested with two REAPER 7.39 instances on one Windows machine; not yet between two machines over the internet, and not yet on macOS or Linux. Good for testing, not for real sessions yet. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and roadmap.
 
 ## Components
 
@@ -32,7 +32,7 @@ The network test (`reacollab_net_test`) is skipped unless a server is running an
 ## Using it
 
 1. Start a server (see below) somewhere everyone can reach.
-2. **Host:** open the project to share, run **ReaCollab: Show window**, enter the server address (`host`, `host:port` or a `ws://` / `wss://` URL; the default port is 8740), a session name, your name and a password, tick **Create session (I am the host)** and connect. Your project becomes the session's content; its audio files are uploaded first (the window shows the progress).
+2. **Host:** open the project to share, run **ReaCollab: Show window**, enter the server address (`host`, `host:port` or a `ws://` URL; the default port is 8740; encrypted `wss://` is not supported yet, see [Testing with someone](#testing-with-someone)), a session name, your name and a password, tick **Create session (I am the host)** and connect. Your project becomes the session's content; its audio files are uploaded first (the window shows the progress).
 3. **Everyone else:** open a **new, empty project tab**, then connect with the same session name and password (without ticking "Create session"). Joining replaces the tracks, tempo map and markers of the open project with the session's. Audio files are downloaded into the **Media folder** (default: `ReaCollab` in REAPER's resource folder); until a file is there its items show as offline. Save the project wherever you like.
 4. Selecting a track locks it for you; the others see it as "being edited by" you. Deselected tracks are released after 2 seconds. Editing a track nobody holds (e.g. a fader in the mixer) locks it briefly as well. If you change a track someone else is editing, your change is undone and you get a notice.
 5. While you play or record, other people's changes wait and are applied when you stop (the window shows how many are waiting). Your own changes are sent right away. You can change this under **Hold others' changes**.
@@ -44,6 +44,32 @@ The network test (`reacollab_net_test`) is skipped unless a server is running an
 11. **Rendered audio:** for a track whose plug-ins you do not have (for example a licensed instrument), someone who has them renders the track in the background and you hear that audio on a local track "<name> [rendered]" at the end of your project; the real track is muted for you. You keep editing the real track as usual (MIDI notes, items, fader, mute): the plug-in's settings stay intact, and a few seconds after a change the renderer's machine renders it again and you get the new audio. The plugins window shows the state under **Rendered audio**. Rendering waits until the renderer stops playback and briefly shows REAPER's render window on their machine.
 
 Server, session, name and media folder are remembered; the password is not.
+
+### Testing with someone
+
+What each of you needs:
+
+- **REAPER 7 on Windows.** The extension is built and tested on Windows only for now. Use the same REAPER version if you can.
+- **ReaImGui** (via ReaPack, see [Building](#building)).
+- **`reaper_reacollab.dll`**: build it (see [Building](#building)), or download it from GitHub: *Actions → extension → the latest green run on `main` → Artifacts → `reaper_reacollab-windows-x64`*. Put it into REAPER's `UserPlugins` folder and restart REAPER.
+
+One of you runs the **server**: build it (see [Server](#server)) or download it from *Actions → server → Artifacts → `reacollab-server`* (`reacollab-server-windows-x64.exe`, `-linux-x64`, `-macos-arm64`), then start it, e.g. `reacollab-server-windows-x64.exe -data-dir C:\ReaCollab-data`. It listens on port 8740.
+
+The other person must be able to reach that port. ReaCollab has no encryption of its own yet (passwords, project and audio travel unencrypted), so do not open the port to the internet. Use **[Tailscale](https://tailscale.com)** (free for this): both install it and sign in; the server's owner either invites the other person to their tailnet or shares just the server's machine with them (*Share* in the Tailscale admin console). The server address is then the machine's Tailscale name or IP, e.g. `my-pc:8740` or `100.101.102.103:8740`. On Windows, allow `reacollab-server` through the firewall when Windows asks (if the check below fails, look there first). Check from the other machine: `http://<address>:8740/healthz` in a browser should show `"status":"ok"`.
+
+Then:
+
+1. Agree on project settings first (sample rate, pan law; see [What is not synchronized](#what-is-not-synchronized)), and ideally on the plug-ins you use.
+2. The host opens the project, **ReaCollab: Show window**, server address, a session name, their name, a password, ticks **Create session** and connects. Wait until the window says "In sync" (audio files are uploaded first).
+3. The other person opens a **new, empty project tab** and connects with the same session name and password. Their project is replaced by the session's.
+4. Bind **ReaCollab: Undo/Redo** to Ctrl+Z / Ctrl+Shift+Z (see 7 above).
+
+Good to know:
+
+- After recording, REAPER asks whether to keep the new files (if that prompt is on); the recording is sent once you answered.
+- While REAPER is not the active window it takes media offline (a REAPER preference); that is normal and not a sync problem.
+- If the other person lacks a plug-in, REAPER warns when opening the project; the track plays as rendered audio (see 11) or they can ask for the plug-in (see 9). A JSFX received while REAPER runs works right away but shows its file name until REAPER is restarted.
+- If something goes wrong: the session window shows the state and notices; `ReaCollab_GetStatus()` (Script API below) returns everything as JSON; the server prints a log line for every join, leave and heartbeat timeout.
 
 ### What is not synchronized
 

@@ -51,6 +51,9 @@ proto::PluginEntry EntryFromInstalled(std::string_view name, std::string_view id
 bool Matches(const FxUse& use, const proto::PluginEntry& e);
 const proto::PluginEntry* Find(const std::vector<proto::PluginEntry>& manifest, const FxUse& use);
 
+// A JSFX path as used to compare them: lower case, '/', without ".jsfx".
+std::string JsKey(std::string_view path);
+
 // File name without folders and plugin extensions, lower case: "C:\VST\Foo.vst3" -> "foo".
 std::string FileKey(std::string_view path);
 

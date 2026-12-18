@@ -5,6 +5,7 @@
 
 #include "core/chunk.h"
 #include "core/fxfiles.h"
+#include "core/plugins.h"
 #include "plugin/fx_access.h"
 #include "core/project_state.h"
 #include "core/render.h"
@@ -98,6 +99,23 @@ void ApplyMarkers(const std::vector<state::Marker>& markers) {
 }  // namespace
 
 int ReaperProject::ChangeCount() { return GetProjectStateChangeCount(nullptr); }
+
+void ReaperProject::ReloadTracksUsing(const proto::PluginEntry& plugin) {
+  std::vector<std::pair<MediaTrack*, std::string>> todo;
+  for (MediaTrack* tr : Tracks()) {
+    if (proxy::Is(tr)) continue;
+    std::string raw = ReadChunk(tr);
+    for (const auto& use : plugins::ParseFx(raw))
+      if (plugins::Matches(use, plugin)) {
+        todo.emplace_back(tr, std::move(raw));
+        break;
+      }
+  }
+  if (todo.empty()) return;
+  PreventUIRefresh(1);
+  for (const auto& [tr, raw] : todo) SetTrackStateChunk(tr, raw.c_str(), false);
+  PreventUIRefresh(-1);
+}
 
 std::string ReaperProject::ReadChunk(MediaTrack* tr) {
   if (buf_.size() < kInitialChunkBuffer) buf_.resize(kInitialChunkBuffer);

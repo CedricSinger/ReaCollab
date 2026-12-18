@@ -37,6 +37,20 @@ jobs:
       - name: Build
         run: CGO_ENABLED=0 go build -trimpath -o reacollab-server ./cmd/reacollab-server
 
+      # Ready-to-run binaries for testing (the SQLite driver is pure Go, so no cgo is needed).
+      - name: Cross-compile
+        run: |
+          mkdir -p dist
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o dist/reacollab-server-windows-x64.exe ./cmd/reacollab-server
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o dist/reacollab-server-linux-x64 ./cmd/reacollab-server
+          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -o dist/reacollab-server-macos-arm64 ./cmd/reacollab-server
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reacollab-server
+          path: server/dist/
+          if-no-files-found: error
+
   docker:
     runs-on: ubuntu-latest
     needs: test

@@ -113,6 +113,52 @@ std::map<std::string, std::string> IndexPluginFolders(const std::vector<std::str
   return out;
 }
 
+std::vector<proto::PluginEntry> FindJsEffects(const std::string& effectsDir) {
+  std::vector<proto::PluginEntry> out;
+  std::error_code ec;
+  const fs::path root = P(effectsDir);
+  if (effectsDir.empty() || !fs::is_directory(root, ec)) return out;
+  size_t visited = 0;
+  fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
+  for (; !ec && it != end && visited < 50000; it.increment(ec), ++visited) {
+    const fs::path& p = it->path();
+    const std::string fileName = U8(p.filename());
+    if (it->is_directory(ec)) {
+      if (it.depth() >= 6 || (!fileName.empty() && fileName[0] == '.')) it.disable_recursion_pending();
+      continue;
+    }
+    if (!it->is_regular_file(ec) || Lower(U8(p.extension())) == ".jsfx-inc") continue;
+    if (it->file_size(ec) > (4u << 20)) continue;  // samples, images and other data
+    std::ifstream f(p, std::ios::binary);
+    std::string head(16384, '\0');
+    f.read(head.data(), std::streamsize(head.size()));
+    head.resize(size_t(f.gcount()));
+    std::string desc;
+    bool found = false;
+    for (size_t pos = 0; pos < head.size() && !found;) {
+      size_t nl = head.find('\n', pos);
+      if (nl == std::string::npos) nl = head.size();
+      std::string line = head.substr(pos, nl - pos);
+      pos = nl + 1;
+      if (line.rfind("\xEF\xBB\xBF", 0) == 0) line.erase(0, 3);  // UTF-8 BOM
+      const size_t start = line.find_first_not_of(" \t");
+      if (start == std::string::npos || line.compare(start, 5, "desc:") != 0) continue;
+      desc = line.substr(start + 5);
+      while (!desc.empty() && (desc.back() == '\r' || desc.back() == ' ' || desc.back() == '\t')) desc.pop_back();
+      desc.erase(0, std::min(desc.find_first_not_of(" \t"), desc.size()));
+      found = true;
+    }
+    if (!found) continue;
+    proto::PluginEntry e;
+    e.format = "JS";
+    e.ident = Generic(p.lexically_relative(root));
+    e.file = e.ident;
+    e.name = desc.empty() ? e.ident : desc;
+    out.push_back(std::move(e));
+  }
+  return out;
+}
+
 std::string ResolvePluginPath(const proto::PluginEntry& e, const std::map<std::string, std::string>& index,
                               const std::string& effectsDir) {
   std::error_code ec;
@@ -224,6 +270,7 @@ std::optional<Packed> PackPlugin(const PackJob& j, const std::string& workDir, c
   if (ok) ok = w.Close();
   if (!ok) {
     error = w.Error();
+    w.Close();  // closes the file even after an error, so it can be removed (Windows)
     fs::remove(P(part), ec);
     return std::nullopt;
   }
