@@ -32,7 +32,7 @@ The network test (`reacollab_net_test`) is skipped unless a server is running an
 ## Using it
 
 1. Start a server (see below) somewhere everyone can reach.
-2. **Host:** open the project to share, run **ReaCollab: Show window**, enter the server address (`host`, `host:port` or a `ws://` URL; the default port is 8740; encrypted `wss://` is not supported yet, see [Testing with someone](#testing-with-someone)), a session name, your name and a password, tick **Create session (I am the host)** and connect. Your project becomes the session's content; its audio files are uploaded first (the window shows the progress).
+2. **Host:** open the project to share, run **ReaCollab: Show window**, enter the server address (`host`, `host:port` or a `ws://` URL; the default port is 8740; encrypted `wss://` is not supported yet, see [Testing with someone](#testing-with-someone)), a session name, your name and a password, tick **Create session (I am the host)** and connect. If the server sets `REACOLLAB_CREATE_PASSWORD`, enter it under **Server create password** (only needed to create a session, not to join one). Your project becomes the session's content; its audio files are uploaded first (the window shows the progress).
 3. **Everyone else:** open a **new, empty project tab**, then connect with the same session name and password (without ticking "Create session"). Joining replaces the tracks, tempo map and markers of the open project with the session's. Audio files are downloaded into the **Media folder** (default: `ReaCollab` in REAPER's resource folder); until a file is there its items show as offline. Save the project wherever you like.
 4. Selecting a track locks it for you; the others see it as "being edited by" you. Deselected tracks are released after 2 seconds. Editing a track nobody holds (e.g. a fader in the mixer) locks it briefly as well. If you change a track someone else is editing, your change is undone and you get a notice.
 5. While you play or record, other people's changes wait and are applied when you stop (the window shows how many are waiting). Your own changes are sent right away. You can change this under **Hold others' changes**.
@@ -60,7 +60,7 @@ The other person must be able to reach that port. ReaCollab has no encryption of
 Then:
 
 1. Agree on project settings first (sample rate, pan law; see [What is not synchronized](#what-is-not-synchronized)), and ideally on the plug-ins you use.
-2. The host opens the project, **ReaCollab: Show window**, server address, a session name, their name, a password, ticks **Create session** and connects. Wait until the window says "In sync" (audio files are uploaded first).
+2. The host opens the project, **ReaCollab: Show window**, server address, a session name, their name, a password, ticks **Create session**, enters the server's create password if it has one (`REACOLLAB_CREATE_PASSWORD`; guests do not need it) and connects. Wait until the window says "In sync" (audio files are uploaded first).
 3. The other person opens a **new, empty project tab** and connects with the same session name and password. Their project is replaced by the session's.
 4. Bind **ReaCollab: Undo/Redo** to Ctrl+Z / Ctrl+Shift+Z (see 7 above).
 

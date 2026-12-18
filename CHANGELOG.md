@@ -10,6 +10,7 @@
 - Fixed: package sizes below 1 MB were shown as "1 MB".
 - Fixed: **Ask** could be clicked again while a request was under way; it now shows "(asked)".
 - Fixed: when packing a plug-in stopped at the size limit, the partial `.zip.part` file stayed behind on Windows.
+- Fixed: a session could not be created on a server with `REACOLLAB_CREATE_PASSWORD`, because the session window had no field for it. It now shows **Server create password** while "Create session" is ticked (not saved, like the session password).
 - `wss://` and `https://` server addresses are refused with a clear message: this build has no TLS yet (use `ws://` over Tailscale).
 - CI: the server workflow uploads ready-to-run server binaries (Windows, Linux, macOS arm64) as the `reacollab-server` artifact.
 - Tests: busy client keeps its session (network test), JSFX found in the Effects folder, sizes, reload after install.

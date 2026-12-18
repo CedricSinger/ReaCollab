@@ -161,6 +161,10 @@ void SessionWindow::DrawConnectForm() {
                    ImGui::InputTextFlags_Password);
   ImGui::InputText(ctx_, "Media folder", mediaFolder_.data(), static_cast<int>(mediaFolder_.size()));
   ImGui::Checkbox(ctx_, "Create session (I am the host)", &create_);
+  if (create_)
+    ImGui::InputTextWithHint(ctx_, "Server create password", "only if the server requires one",
+                             createPassword_.data(), static_cast<int>(createPassword_.size()),
+                             ImGui::InputTextFlags_Password);
   DrawDeferMode();
   ImGui::TextWrapped(ctx_, create_ ? "If the session is new, the open project becomes its content. If it "
                                      "exists already, joining replaces the open project with it."
@@ -174,6 +178,7 @@ void SessionWindow::DrawConnectForm() {
     s.userName = userName_.data();
     s.password = password_.data();
     s.create = create_;
+    s.createPassword = createPassword_.data();
     s.mediaFolder = mediaFolder_.data();
     formError_ = app_.Connect(s);
   }
