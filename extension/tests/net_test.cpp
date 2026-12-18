@@ -20,6 +20,7 @@
 
 #include "core/fxfiles.h"
 #include "core/plugin_sync.h"
+#include "core/render_sync.h"
 #include "core/sha256.h"
 #include "net/blob_client.h"
 #include "net/media_library.h"
@@ -540,6 +541,131 @@ void PluginScenario(const ServerUrl& url, const std::string& session) {
   std::printf("plugin scenario done\n");
 }
 
+// Remote rendering (§12.5): Bob lacks Alice's instrument. Alice renders the track, Bob gets
+// the audio; Bob edits the track, Alice renders the change, the plug-in state stays.
+struct TestRenderHost : RenderHost {
+  FakeProject& project;
+  net::MediaLibrary& media;
+  std::filesystem::path dir;
+  RenderSync* sync = nullptr;
+  int rendered = 0;
+  std::vector<render::TrackPlan> shown;
+  TestRenderHost(FakeProject& p, net::MediaLibrary& m, std::filesystem::path d) : project(p), media(m), dir(std::move(d)) {}
+
+  void RenderTrack(const std::string& job, const std::string& guid) override {
+    ++rendered;
+    const auto path = dir / (job + ".wav");
+    WriteFile(path, "RIFF rendered " + project.State(guid));  // "audio" that depends on the track
+    sync->OnRendered(job, path.string(), 4.0, 48000, "");
+  }
+  std::optional<media::Ref> FileRef(const std::string& path, bool& pending) override {
+    return media.RefForPath(path, pending);
+  }
+  void SetRender(const std::string& guid, const std::optional<std::string>& state) override {
+    if (state) project.renders[guid] = *state;
+    else project.renders.erase(guid);
+  }
+  void ShowRenders(const std::vector<render::TrackPlan>& t) override { shown = t; }
+};
+
+void RenderScenario(const ServerUrl& url, const std::string& session) {
+  namespace fs = std::filesystem;
+  const fs::path tmp = fs::temp_directory_path() / ("reacollab-render-" + session);
+  fs::remove_all(tmp);
+  const std::string kA = "{00000000-0000-0000-0000-0000000000A4}";
+  SessionClient::Timing timing;
+  timing.releaseGrace = 0.3;
+  SyncEngine::Timing st;
+  st.debounce = 0.05;
+  st.rescanInterval = 0.2;
+  RenderSync::Timing rt;
+  rt.interval = 0.1;
+  rt.quiet = 0.3;
+  rt.retry = 1;
+  SyncPeer alice(timing, st, url.http), bob(timing, st, url.http);
+  net::MediaLibrary aliceMedia, bobMedia;
+  aliceMedia.SetRoot((tmp / "alice" / "media").string());
+  bobMedia.SetRoot((tmp / "bob" / "media").string());
+  TestPluginHost aliceHost(aliceMedia), bobHost(bobMedia);
+  PluginSync alicePlugins(alice.client, aliceHost, Now), bobPlugins(bob.client, bobHost, Now);
+  aliceHost.sync = &alicePlugins;
+  bobHost.sync = &bobPlugins;
+  proto::UserManifest am;
+  am.plugins.push_back({"VST3", "Thing (Someone)", "Thing.vst3", "Thing.vst3", "1.0", true});
+  alicePlugins.SetLocalManifest(am);
+  bobPlugins.SetLocalManifest({});
+  EngineRenderContext aliceCtx(alice.client, alice.engine, alicePlugins), bobCtx(bob.client, bob.engine, bobPlugins);
+  TestRenderHost aliceRender(alice.project, aliceMedia, tmp / "alice" / "renders");
+  TestRenderHost bobRender(bob.project, bobMedia, tmp / "bob" / "renders");
+  RenderSync aliceSync(aliceCtx, aliceRender, Now, rt), bobSync(bobCtx, bobRender, Now, rt);
+  aliceRender.sync = &aliceSync;
+  bobRender.sync = &bobSync;
+  for (auto [p, m, ps, rs] : {std::tuple{&alice, &aliceMedia, &alicePlugins, &aliceSync},
+                              std::tuple{&bob, &bobMedia, &bobPlugins, &bobSync}}) {
+    p->media = m;
+    p->session = session;
+    p->engine.SetMedia(m);
+    p->client.AddListener(ps);
+    p->engine.SetStatesObserver([ps](const std::map<std::string, LocalObject>& s) { ps->SetProjectStates(s); });
+    p->extra = [p, rs] {
+      rs->SetUserId(p->client.UserId());
+      rs->Tick();
+    };
+  }
+
+  const std::string fxChain =
+      "<FXCHAIN\n<VST \"VST3i: Thing (Someone)\" Thing.vst3 0 \"\" 1{ABC} \"\"\nAAAA\n>\nFXID {F1}\n>\n";
+  const std::string v1 = "<TRACK\nNAME Synth\nMUTESOLO 0 0 0\n" + fxChain + ">\n";
+  alice.project.tracks = {{kA, 0, v1}};
+  alice.client.Connect({url.ws, session, "Alice", "pw", "", /*create=*/true});
+  EXPECT(WaitSync({&alice}, [&] { return alice.Settled() && alice.engine.Seq() >= 5; }));
+  bob.client.Connect({url.ws, session, "Bob", "pw"});
+
+  // Bob hears what Alice rendered.
+  auto current = [&](const std::string& state) -> std::optional<render::Render> {
+    const render::TrackPlan* t = bobSync.LastPlan().Find(kA);
+    if (!t || t->status != render::Status::Current || !t->render || !bobMedia.HasLocal(t->render->audio.hash))
+      return std::nullopt;
+    if (bobRender.shown.size() != 1 || bobRender.shown[0].guid != kA) return std::nullopt;
+    if (ReadFile(bobMedia.LocalPath(t->render->audio)) != "RIFF rendered " + state) return std::nullopt;
+    return t->render;
+  };
+  EXPECT(WaitSync({&alice, &bob}, [&] { return bob.Settled() && current(v1).has_value(); }, 20));
+  const auto first = current(v1);
+  EXPECT(first && first->renderer == alice.client.UserId());
+  EXPECT(aliceRender.rendered == 1);
+  EXPECT(aliceRender.shown.empty());  // Alice plays the track herself
+  EXPECT(alice.engine.History().Rows().size() == bob.engine.History().Rows().size());
+
+  // Bob edits the MIDI; Alice renders the change and the plug-in state stays.
+  const std::string v2 = "<TRACK\nNAME Synth\nMUTESOLO 0 0 0\n<ITEM\nPOSITION 1\n<SOURCE MIDI\nE 0 90 3c 60\n>\n>\n" +
+                         fxChain + ">\n";
+  bob.project.Edit(kA, v2);
+  EXPECT(WaitSync({&alice, &bob}, [&] {
+    return alice.project.State(kA) == v2 && current(v2).has_value() && bob.Settled();
+  }, 20));
+  const auto second = current(v2);
+  EXPECT(second && first && second->audio.hash != first->audio.hash && second->input != first->input);
+  EXPECT(alice.project.State(kA).find(fxChain) != std::string::npos);
+  EXPECT(bob.project.State(kA) == v2);
+  EXPECT(aliceRender.rendered == 2);
+
+  // A mute is no new render: the render is pre-fader.
+  const std::string v3 = "<TRACK\nNAME Synth\nMUTESOLO 1 0 0\n<ITEM\nPOSITION 1\n<SOURCE MIDI\nE 0 90 3c 60\n>\n>\n" +
+                         fxChain + ">\n";
+  bob.project.Edit(kA, v3);
+  EXPECT(WaitSync({&alice, &bob}, [&] { return alice.project.State(kA) == v3 && bob.Settled(); }, 20));
+  WaitSync({&alice, &bob}, [] { return false; }, 1);
+  EXPECT(aliceRender.rendered == 2);
+  const render::TrackPlan* t = bobSync.LastPlan().Find(kA);
+  EXPECT(t && t->status == render::Status::Current && t->sharedMute);
+
+  bob.client.Disconnect();
+  alice.client.Disconnect();
+  fs::remove_all(tmp);
+  std::printf("render scenario done\n");
+}
+
 }  // namespace
 
 int main() {
@@ -610,6 +736,7 @@ int main() {
   MediaScenario(*url, session + "-media");
   HistoryScenario(*url, session + "-history");
   PluginScenario(*url, session + "-plugins");
+  RenderScenario(*url, session + "-render");
 
   std::printf("%s\n", g_failures == 0 ? "net test passed" : "net test FAILED");
   return g_failures == 0 ? 0 : 1;

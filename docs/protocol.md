@@ -67,6 +67,7 @@ Codes: `bad_request`, `unsupported_version`, `auth_failed`, `session_not_found`,
 |---|---|---|
 | `track` | track GUID, e.g. `{0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0}` | |
 | `master`, `tracklist`, `tempo`, `markers`, `project` | same as the type | global, cannot be deleted |
+| `render` | track GUID | rendered audio of that track (M8); may be deleted |
 
 An object reference is `{"type": "track", "id": "{…}"}`.
 
@@ -350,6 +351,25 @@ media: their hashes are listed in `media_refs` and they are uploaded to `/blobs`
 transaction. Receivers download them into their plugin data folder and replace the sender's path
 in the plugin's state by their own.
 
-## Not implemented yet
+## Rendered audio (M8)
 
-`render.status` (M8, server to client) is not sent yet.
+A `render` object holds the audio of a track rendered by a participant who has all of its
+plug-ins, for participants who do not. Its state:
+
+```
+<RENDER
+INPUT <sha256 of what was rendered>
+LENGTH <seconds>
+RATE <sample rate>
+BY <user id of the renderer>
+<SOURCE WAVE
+FILE "media/<sha256>/<name>.wav"
+>
+>
+```
+
+The audio file is media: its hash is in `media_refs` and it is uploaded to `/blobs` before the
+transaction. Render objects are locked like the other global objects (implicitly, with a TTL).
+Clients send them in transactions of their own, labeled `Rendered audio`. The server treats
+them like any other object. There is no `render.status` message: each client derives the state
+of a render from the server states.

@@ -2,6 +2,8 @@
 
 #include <algorithm>
 
+#include "core/render.h"
+
 namespace reacollab::history {
 
 namespace {
@@ -153,6 +155,10 @@ void Mirror::Rebuild() const {
   std::map<int, size_t> stepRow;       // step -> row
 
   for (const auto& [first, tx] : txs_) {
+    // Rendered audio (§12.5) is no edit: not listed, not undoable, does not end a redo.
+    if (!tx.ops.empty() && std::all_of(tx.ops.begin(), tx.ops.end(),
+                                       [](const proto::Op& op) { return render::IsRender(op.object); }))
+      continue;
     UserState& u = users_[tx.author];
     const TxKind kind = KindOf(tx);
     const int64_t last = tx.ops.back().seq;

@@ -4,6 +4,7 @@
 
 #include "core/chunk.h"
 #include "core/fxfiles.h"
+#include "core/render.h"
 #include "core/project_state.h"
 #include "core/sha256.h"
 
@@ -280,6 +281,7 @@ void SyncEngine::Tick() {
   if (count != lastCount_) {
     lastCount_ = count;
     dirty_ = true;
+    unreadEdits_ = true;
     lastChange_ = now;
   }
   // Not every change bumps the change count (e.g. some API calls without an undo point).
@@ -292,6 +294,7 @@ void SyncEngine::Tick() {
   if (dirty_ && !outgoing_ && lockWait_.empty() && !waitForIncoming && now - lastChange_ >= timing_.debounce &&
       now >= holdUntil_) {
     dirty_ = false;
+    unreadEdits_ = false;
     lastScan_ = now;
     Detect();
   }
@@ -537,6 +540,8 @@ void SyncEngine::ApplyAndRecord(std::vector<Change> changes, const std::map<std:
   for (const auto& [obj, text] : project_.TakeWarnings()) Tell(obj, text);
   const auto after = project_.ReadAll();
   lastCount_ = project_.ChangeCount();
+  lastLocal_.clear();
+  for (const auto& [key, lo] : after) lastLocal_[key] = Sha256Hex(lo.state);
 
   for (const auto& [key, lo] : after) {
     const std::string h = Sha256Hex(lo.state);
@@ -583,9 +588,11 @@ void SyncEngine::Detect() {
   if (statesObserver_) statesObserver_(local);
   std::map<std::string, std::optional<std::string>> hashes;
   std::map<std::string, ObjectRef> refs;
+  lastLocal_.clear();
   for (const auto& [key, lo] : local) {
     hashes[key] = Sha256Hex(lo.state);
     refs[key] = lo.object;
+    lastLocal_[key] = *hashes[key];
   }
   for (const auto& [key, o] : objs_)
     if (!refs.count(key)) {
@@ -599,6 +606,21 @@ void SyncEngine::Detect() {
     if (h != (o ? o->localBase : std::nullopt)) changed.insert(key);
   }
   if (changed.empty()) return;
+  // Rendered audio (§12.5) goes in transactions of its own: it is not an edit of the user
+  // (not undoable, own label). User edits first; the renders on the next round.
+  bool onlyRenders = true;
+  for (const auto& key : changed) onlyRenders = onlyRenders && render::IsRender(refs[key]);
+  if (!onlyRenders) {
+    bool any = false;
+    for (auto it = changed.begin(); it != changed.end();)
+      if (render::IsRender(refs[*it])) {
+        it = changed.erase(it);
+        any = true;
+      } else {
+        ++it;
+      }
+    if (any) dirty_ = true;
+  }
 
   // Held back during playback: a local change to an object someone else changed in the
   // meantime is based on an old version. Their version wins (they committed first): apply
@@ -666,7 +688,7 @@ void SyncEngine::Detect() {
 
   Outgoing out;
   out.txId = proto::NewUuid();
-  out.label = proto::TruncateLabel(project_.UndoLabel());
+  out.label = onlyRenders ? std::string("Rendered audio") : proto::TruncateLabel(project_.UndoLabel());
   for (const auto& key : changed) {
     const ObjInfo* o = FindObj(key);
     const auto serverHash = o ? o->serverHash : std::nullopt;
@@ -862,6 +884,26 @@ void SyncEngine::FetchMedia(const std::vector<Change>& applied) {
       }
     }
   }
+}
+
+std::vector<SyncEngine::ServerObject> SyncEngine::ServerObjects() const {
+  std::vector<ServerObject> out;
+  for (const auto& [key, o] : objs_)
+    if (o.serverHash && o.serverState) out.push_back({o.ref, *o.serverHash, *o.serverState});
+  return out;
+}
+
+bool SyncEngine::Clean(const proto::ObjectRef& ref) const {
+  const std::string key = ref.Key();
+  const ObjInfo* o = FindObj(key);
+  if (!o || !o->serverHash || !o->localBase || unreadEdits_) return false;
+  auto l = lastLocal_.find(key);
+  if (l == lastLocal_.end() || l->second != *o->localBase) return false;
+  if (PendingAuthors().count(key) || lockWait_.count(key) || refresh_.count(key)) return false;
+  if (outgoing_)
+    for (const auto& op : outgoing_->ops)
+      if (op.object == ref) return false;
+  return true;
 }
 
 size_t SyncEngine::MediaUploads() const { return outgoing_ ? outgoing_->mediaUploads.size() : 0; }
@@ -1072,6 +1114,7 @@ void SyncEngine::PlanRestore(PendingRevert& r, const proto::Snapshot& at) {
   for (const auto& [key, o] : objs_)
     if (o.serverHash && !target.count(key)) target[key] = {o.ref, std::nullopt};
   for (const auto& [key, t] : target) {
+    if (render::IsRender(t.first)) continue;  // follows the tracks by itself (re-rendered)
     const ObjInfo* o = FindObj(key);
     const auto cur = o ? o->serverHash : std::nullopt;
     if (cur == t.second) continue;

@@ -2,6 +2,9 @@
 
 // The current REAPER project as seen by the sync engine. Main thread only.
 
+#include <map>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include "core/sync_engine.h"
@@ -23,6 +26,11 @@ class ReaperProject : public Project {
   std::string UndoLabel() override;
   std::vector<std::pair<proto::ObjectRef, std::string>> TakeWarnings() override;
 
+  // Render objects (§12.5) are kept in memory only: they are shared, but not part of the
+  // REAPER project. track GUID -> state.
+  const std::map<std::string, std::string>& Renders() const { return renders_; }
+  void SetRender(const std::string& trackGuid, const std::optional<std::string>& state);
+
  private:
   std::string ReadChunk(MediaTrack* tr);
   void ApplyTrackList(const std::string& state);
@@ -30,6 +38,7 @@ class ReaperProject : public Project {
   std::string AttachFxFiles(MediaTrack* tr, std::string state, bool& incomplete);
   void LinkFxFiles(MediaTrack* tr, const proto::ObjectRef& obj, const std::string& state);
   std::vector<std::pair<proto::ObjectRef, std::string>> warnings_;
+  std::map<std::string, std::string> renders_;
   std::vector<char> buf_;
   net::MediaLibrary& media_;
 };

@@ -8,6 +8,7 @@
 
 #include "core/fxfiles.h"
 #include "core/plugin_sync.h"
+#include "core/render_sync.h"
 #include "core/session_client.h"
 #include "core/sync_engine.h"
 #include "net/blob_client.h"
@@ -16,6 +17,7 @@
 #include "plugin/plugin_host.h"
 #include "plugin/project.h"
 #include "plugin/reaper_project.h"
+#include "plugin/render_host.h"
 
 struct reaper_plugin_info_t;
 
@@ -97,6 +99,8 @@ class App {
   // Plug-ins (§12).
   PluginSync& Plugins() { return plugins_; }
   ReaperPluginHost& PluginHost() { return pluginHost_; }
+  // Remote rendering (§12.5).
+  const RenderSync& Renders() const { return renders_; }
   // Shows the disclaimer once (a modal dialog: not inside an ImGui frame). False: declined.
   bool ConfirmPluginDisclaimer();
   void ApplyPluginSettings();  // after the settings changed
@@ -136,6 +140,9 @@ class App {
   SyncEngine engine_;
   ReaperPluginHost pluginHost_;
   PluginSync plugins_;
+  EngineRenderContext renderContext_;
+  ReaperRenderHost renderHost_;
+  RenderSync renders_;
   struct PendingFxFile {
     std::string trackGuid, fxGuid, path;
   };

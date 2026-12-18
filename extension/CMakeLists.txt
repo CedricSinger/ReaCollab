@@ -102,6 +102,8 @@ add_library(reacollab_core STATIC
   src/core/plugins.cpp
   src/core/fxfiles.cpp
   src/core/plugin_sync.cpp
+  src/core/render.cpp
+  src/core/render_sync.cpp
 )
 target_include_directories(reacollab_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -136,7 +138,9 @@ add_library(reaper_reacollab SHARED
   src/plugin/fx_access.cpp
   src/plugin/plugin_host.cpp
   src/plugin/project.cpp
+  src/plugin/proxy_tracks.cpp
   src/plugin/reaper_project.cpp
+  src/plugin/render_host.cpp
   src/plugin/script_api.cpp
   src/ui/imgui_api.cpp
   src/ui/plugins_window.cpp

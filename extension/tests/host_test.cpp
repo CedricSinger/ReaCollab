@@ -147,6 +147,22 @@ int FakeTrackFX_GetRecCount(MediaTrack*) { return 0; }
 bool FakeTrackFX_SetNamedConfigParm(MediaTrack*, int, const char*, const char*) { return false; }
 bool FakeGetConfigVarString(const char*, char* buf, int sz) { if (sz > 0) buf[0] = 0; return false; }
 int FakeKbdEnumerateActions(KbdSectionInfo*, int, const char**) { return 0; }
+// Remote rendering (M8).
+MediaItem* FakeAddMediaItemToTrack(MediaTrack*) { return nullptr; }
+MediaItem_Take* FakeAddTakeToMediaItem(MediaItem*) { return nullptr; }
+int FakeCountTrackMediaItems(MediaTrack*) { return 0; }
+bool FakeDeleteTrackMediaItem(MediaTrack*, MediaItem*) { return false; }
+double FakeGetProjectLength(ReaProject*) { return 0; }
+double FakeGetSetProjectInfo(ReaProject*, const char*, double, bool) { return 0; }
+bool FakeGetSetProjectInfo_String(ReaProject*, const char*, char* buf, bool set) {
+  if (!set && buf) buf[0] = 0;
+  return false;
+}
+MediaItem* FakeGetTrackMediaItem(MediaTrack*, int) { return nullptr; }
+PCM_source* FakePCM_Source_CreateFromFile(const char*) { return nullptr; }
+void FakePCM_Source_Destroy(PCM_source*) {}
+bool FakeSetMediaItemInfo_Value(MediaItem*, const char*, double) { return false; }
+bool FakeSetMediaItemTake_Source(MediaItem_Take*, PCM_source*) { return false; }
 
 void* FakeGetFunc(const char* name) {
   static const std::map<std::string, void*> funcs = {
@@ -210,6 +226,18 @@ void* FakeGetFunc(const char* name) {
       {"TrackFX_SetNamedConfigParm", reinterpret_cast<void*>(&FakeTrackFX_SetNamedConfigParm)},
       {"get_config_var_string", reinterpret_cast<void*>(&FakeGetConfigVarString)},
       {"kbd_enumerateActions", reinterpret_cast<void*>(&FakeKbdEnumerateActions)},
+      {"AddMediaItemToTrack", reinterpret_cast<void*>(&FakeAddMediaItemToTrack)},
+      {"AddTakeToMediaItem", reinterpret_cast<void*>(&FakeAddTakeToMediaItem)},
+      {"CountTrackMediaItems", reinterpret_cast<void*>(&FakeCountTrackMediaItems)},
+      {"DeleteTrackMediaItem", reinterpret_cast<void*>(&FakeDeleteTrackMediaItem)},
+      {"GetProjectLength", reinterpret_cast<void*>(&FakeGetProjectLength)},
+      {"GetSetProjectInfo", reinterpret_cast<void*>(&FakeGetSetProjectInfo)},
+      {"GetSetProjectInfo_String", reinterpret_cast<void*>(&FakeGetSetProjectInfo_String)},
+      {"GetTrackMediaItem", reinterpret_cast<void*>(&FakeGetTrackMediaItem)},
+      {"PCM_Source_CreateFromFile", reinterpret_cast<void*>(&FakePCM_Source_CreateFromFile)},
+      {"PCM_Source_Destroy", reinterpret_cast<void*>(&FakePCM_Source_Destroy)},
+      {"SetMediaItemInfo_Value", reinterpret_cast<void*>(&FakeSetMediaItemInfo_Value)},
+      {"SetMediaItemTake_Source", reinterpret_cast<void*>(&FakeSetMediaItemTake_Source)},
   };
   auto it = funcs.find(name);
   return it == funcs.end() ? nullptr : it->second;  // e.g. no ReaImGui installed
@@ -285,6 +313,7 @@ int main(int argc, char** argv) {
     char buf[4096];
     EXPECT(!getStatus(buf, sizeof(buf)));
     EXPECT(std::string(buf).find("\"state\":\"disconnected\"") != std::string::npos);
+    EXPECT(std::string(buf).find("\"renders\":[]") != std::string::npos);
   }
   if (g_registered.count("API_ReaCollab_Connect")) {
     auto connect = reinterpret_cast<const char* (*)(const char*, const char*, const char*, const char*, bool)>(

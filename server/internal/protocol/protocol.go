@@ -82,6 +82,9 @@ const (
 	ObjTempo     = "tempo"
 	ObjMarkers   = "markers"
 	ObjProject   = "project"
+	// ObjRender is the rendered audio of a track (id: the track's GUID) for
+	// participants who miss one of its plugins (remote rendering, M8).
+	ObjRender = "render"
 )
 
 // ObjectRef identifies a synced object.
@@ -100,7 +103,7 @@ var trackIDPattern = regexp.MustCompile(`^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-
 // Validate checks the object type and ID. Global objects use their type as ID.
 func (o ObjectRef) Validate() error {
 	switch o.Type {
-	case ObjTrack:
+	case ObjTrack, ObjRender:
 		if !trackIDPattern.MatchString(o.ID) {
 			return fmt.Errorf("invalid track id %q (want {GUID})", o.ID)
 		}
@@ -456,7 +459,7 @@ func validateOp(op *Op) error {
 	if op.AfterState != nil && op.AfterHash == nil {
 		return errors.New("after_state given without after_hash")
 	}
-	global := op.ObjectType != ObjTrack
+	global := op.ObjectType != ObjTrack && op.ObjectType != ObjRender
 	switch op.Kind {
 	case KindEdit:
 		if op.BeforeHash == nil || op.AfterHash == nil {

@@ -10,13 +10,13 @@ func hp(c byte) *string { s := strings.Repeat(string(c), 64); return &s }
 const guid = "{0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0}"
 
 func TestObjectRefValidate(t *testing.T) {
-	ok := []ObjectRef{{"track", guid}, {"tempo", "tempo"}, {"tracklist", "tracklist"}, {"master", "master"}}
+	ok := []ObjectRef{{"track", guid}, {"tempo", "tempo"}, {"tracklist", "tracklist"}, {"master", "master"}, {"render", guid}}
 	for _, o := range ok {
 		if err := o.Validate(); err != nil {
 			t.Errorf("%v: %v", o, err)
 		}
 	}
-	bad := []ObjectRef{{"track", "abc"}, {"tempo", "x"}, {"media", "x"}, {"", ""}}
+	bad := []ObjectRef{{"track", "abc"}, {"tempo", "x"}, {"media", "x"}, {"", ""}, {"render", "render"}}
 	for _, o := range bad {
 		if o.Validate() == nil {
 			t.Errorf("%v accepted", o)
@@ -31,7 +31,8 @@ func TestValidateSubmit(t *testing.T) {
 	rev := "r"
 	undo := op("undo", hp('a'), hp('b'))
 	undo.RevertsOpID = &rev
-	valid := []Op{op("create", nil, hp('a')), op("edit", hp('a'), hp('b')), op("delete", hp('a'), nil), undo, op("restore", nil, hp('a'))}
+	renderDelete := Op{OpID: "o", Kind: "delete", ObjectType: "render", ObjectID: guid, BeforeHash: hp('a')}
+	valid := []Op{op("create", nil, hp('a')), op("edit", hp('a'), hp('b')), op("delete", hp('a'), nil), undo, op("restore", nil, hp('a')), renderDelete}
 	for _, o := range valid {
 		if err := ValidateSubmit(&OpSubmit{TxID: "t", Ops: []Op{o}}, 10); err != nil {
 			t.Errorf("%s: %v", o.Kind, err)

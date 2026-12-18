@@ -7,6 +7,8 @@
 #include "core/fxfiles.h"
 #include "plugin/fx_access.h"
 #include "core/project_state.h"
+#include "core/render.h"
+#include "plugin/proxy_tracks.h"
 #include "reaper_api.h"
 
 namespace reacollab::plugin {
@@ -143,12 +145,25 @@ std::map<std::string, LocalObject> ReaperProject::ReadAll() {
     return guids[size_t(i)];
   };
 
+  // Proxy tracks are local: not shared, not in the track list. A track with a proxy is muted
+  // here; its shared mute is the proxy's (§12.5).
+  std::map<std::string, MediaTrack*> proxies;
+  std::vector<bool> isProxy(tracks.size(), false);
+  for (size_t i = 0; i < tracks.size(); ++i)
+    if (std::string orig = proxy::Original(tracks[i]); !orig.empty()) {
+      isProxy[i] = true;
+      proxies.emplace(std::move(orig), tracks[i]);
+    }
+
   std::vector<state::TrackListEntry> list;
   for (size_t i = 0; i < tracks.size(); ++i) {
+    if (isProxy[i]) continue;
     const ObjectRef ref = ObjectRef::Track(guids[i]);
     incomplete = false;
     std::string st = chunk::Normalize(ReadChunk(tracks[i]), chunk::Kind::Track, indexToGuid, pathToRef);
     st = AttachFxFiles(tracks[i], std::move(st), incomplete);
+    if (auto p = proxies.find(guids[i]); p != proxies.end())
+      st = render::WithMute(st, GetMediaTrackInfo_Value(p->second, "B_MUTE") != 0);
     out[ref.Key()] = {ref, std::move(st), incomplete};
     list.push_back({guids[i], int(GetMediaTrackInfo_Value(tracks[i], "I_FOLDERDEPTH"))});
   }
@@ -161,6 +176,10 @@ std::map<std::string, LocalObject> ReaperProject::ReadAll() {
     put("master", chunk::Normalize(ReadChunk(master), chunk::Kind::Master, indexToGuid));
   put("tempo", state::FormatTempo(ReadTempo()));
   put("markers", state::FormatMarkers(ReadMarkers()));
+  for (const auto& [guid, st] : renders_) {
+    const ObjectRef ref = render::Ref(guid);
+    out[ref.Key()] = {ref, st};
+  }
   return out;
 }
 
@@ -206,6 +225,11 @@ void ReaperProject::LinkFxFiles(MediaTrack* tr, const ObjectRef& obj, const std:
   fx::SetRegistrations(tr, fxfiles::Format(local));
 }
 
+void ReaperProject::SetRender(const std::string& trackGuid, const std::optional<std::string>& state) {
+  if (state) renders_[trackGuid] = *state;
+  else renders_.erase(trackGuid);
+}
+
 std::vector<std::pair<ObjectRef, std::string>> ReaperProject::TakeWarnings() {
   auto out = std::move(warnings_);
   warnings_.clear();
@@ -241,6 +265,9 @@ void ReaperProject::Apply(const std::vector<Change>& changes) {
   for (MediaTrack* tr : Tracks())
     if (IsTrackSelected(tr)) selected.insert(Guid(tr));
 
+  for (const auto& c : changes)
+    if (render::IsRender(c.object)) SetRender(c.object.id, c.state);
+
   PreventUIRefresh(1);
   for (const auto& c : changes)
     if (c.object.type == "tracklist" && c.state) ApplyTrackList(*c.state);
@@ -248,6 +275,7 @@ void ReaperProject::Apply(const std::vector<Change>& changes) {
     if (c.object.type == "track" && !c.state)
       if (MediaTrack* tr = FindTrack(c.object.id)) DeleteTrack(tr);
 
+  auto proxies = proxy::All();
   for (const auto& c : changes) {
     if (c.object.type != "track" || !c.state) continue;
     MediaTrack* tr = FindTrack(c.object.id);
@@ -268,6 +296,11 @@ void ReaperProject::Apply(const std::vector<Change>& changes) {
                                                [&](const media::Ref& r) { return media_.LocalPath(r); });
     SetTrackStateChunk(tr, raw.c_str(), false);
     LinkFxFiles(tr, c.object, *c.state);
+    // Played by its proxy here: the shared mute goes to the proxy, the track stays muted.
+    if (auto p = proxies.find(c.object.id); p != proxies.end()) {
+      SetMediaTrackInfo_Value(p->second, "B_MUTE", render::Muted(*c.state).value_or(false) ? 1 : 0);
+      SetMediaTrackInfo_Value(tr, "B_MUTE", 1);
+    }
   }
 
   for (const auto& c : changes) {
@@ -314,6 +347,7 @@ std::string ReaperProject::DisplayName(const ObjectRef& o) {
   if (o.type == "tracklist") return "the track list";
   if (o.type == "tempo") return "the tempo map";
   if (o.type == "markers") return "the markers";
+  if (render::IsRender(o)) return "the rendered audio of " + DisplayName(ObjectRef::Track(o.id));
   return o.Key();
 }
 

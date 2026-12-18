@@ -21,6 +21,7 @@ struct FakeProject : reacollab::Project {
   std::vector<Track> tracks;
   std::map<std::string, std::string> globals = {
       {"master", "MASTER vol=1\n"}, {"tempo", "TEMPO 1\nBPM 120\n"}, {"markers", "MARKERS 1\n"}};
+  std::map<std::string, std::string> renders;  // track GUID -> render object state (§12.5)
   int count = 0;
   int applies = 0;
   std::set<std::string> incomplete;  // track GUIDs whose media is "still being hashed"
@@ -40,6 +41,10 @@ struct FakeProject : reacollab::Project {
     m[tl.Key()] = {tl, reacollab::state::FormatTrackList(list)};
     for (const auto& [type, st] : globals) {
       const ObjectRef r{type, type};
+      m[r.Key()] = {r, st};
+    }
+    for (const auto& [guid, st] : renders) {
+      const ObjectRef r{"render", guid};
       m[r.Key()] = {r, st};
     }
     return m;
@@ -72,6 +77,9 @@ struct FakeProject : reacollab::Project {
         } else {
           tracks.push_back({c.object.id, 0, *c.state});
         }
+      } else if (c.object.type == "render") {
+        if (c.state) renders[c.object.id] = *c.state;
+        else renders.erase(c.object.id);
       } else if (c.object.type != "tracklist" && c.state) {
         globals[c.object.type] = *c.state;
       }

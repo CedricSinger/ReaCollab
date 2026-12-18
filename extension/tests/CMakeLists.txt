@@ -8,6 +8,7 @@ add_executable(reacollab_tests
   test_sync_engine.cpp
   test_history.cpp
   test_plugins.cpp
+  test_render.cpp
 )
 target_link_libraries(reacollab_tests PRIVATE reacollab_core)
 target_compile_definitions(reacollab_tests PRIVATE

@@ -109,7 +109,7 @@ Every synced object has a stable ID and a **state** (normalized text) whose SHA-
 | `markers` | fixed `markers` | markers and regions | Global |
 | `project` | fixed `project` | selected project settings (sample rate, timebase, etc.) | Global, rarely changed |
 | `media` | SHA-256 | file content | Not locked; immutable blobs |
-| `render` | track GUID | rendered audio of a track for participants without its plugins (§12.5) | Not locked; written only by the renderer |
+| `render` | track GUID | rendered audio of a track for participants without its plugins (§12.5) | Implicit lock with a TTL like the global objects (M8); written only by the renderer |
 
 State formats of the global objects *(M3)* (text, one record per line, numbers as `%.12g`):
 - `tracklist`: `TRACKLIST 1`, then `T <guid> <folder depth>` per track (`I_FOLDERDEPTH`).
@@ -345,6 +345,36 @@ For plugins a participant does not have (licensed, other OS) and whose data cann
 - **Remote edit loop:** Bob edits MIDI on the real track → normal sync → Alice's client sees the stale render, renders, uploads → Bob's proxy updates (seconds to tens of seconds).
 - Verify in REAPER: how to render one track without blocking the renderer's UI noticeably (freeze vs. "apply FX to new take" vs. a render to file of the track), what freeze/render does with receives, and that a missing plugin's state survives `GetTrackStateChunk`/`SetTrackStateChunk` unchanged.
 
+*(M8)* Implementation notes (`core/render`, `core/render_sync`, `plugin/render_host`, `plugin/proxy_tracks`, plugins window):
+- **`render` object:** its state looks like a chunk, so the media pipeline of M5 carries the audio unchanged (`chunk::MediaRefs` finds the `FILE` line, the hash goes into `media_refs`, the receiver downloads it):
+  ```
+  <RENDER
+  INPUT <sha256>
+  LENGTH 12.5
+  RATE 48000
+  BY <user id>
+  <SOURCE WAVE
+  FILE "media/<sha256>/<name>.wav"
+  >
+  >
+  ```
+  Render objects are kept in memory by the client (not in the `.rpp`); a joining client gets them from the snapshot. Like the other global objects they use implicit locks with a TTL. A change that is only render objects is sent as a transaction of its own with the label "Rendered audio"; when a scan finds user edits and render objects together, the user edits go first. The history neither lists nor undoes these transactions, and they do not clear the redo stack; restore-to-point skips render objects.
+- **Planning** (every second, the same on every machine, from the server states): *needers* are online users with a manifest who miss an FX of the track (`plugins::Find`, as in §12.2). The *renderer* is the track's last author if they can load every FX and are online, else the capable online user with the smallest id. Tracks nobody online needs get no render. A render of a deleted track is deleted by the online user with the smallest id.
+- **Input hash** = sha256 over the track state **without `VOLPAN` and `MUTESOLO`**, the tempo object's hash and the server hashes of the tracks sending into it (AUXRECV GUIDs, one level deep). The render is a **pre-fader stem**, so fader, pan and mute changes need no new render: the proxy follows the real track's fader, pan and solo.
+- **Rendering** (`RenderSync`): only when not playing or recording, once the input has not changed for 3 s, and only when the track, the tempo map and the senders are *clean* in the engine (what is local is what was last applied or acknowledged; nothing unread, unsent or pending for them). One render at a time; after a failure 30 s pause for that track. The result is hashed by the media library, then written as the render object; it is not rendered again while that render is on its way to the server.
+- **REAPER render:** the project's render settings are saved, set to stems of the selected track, pre-fader (`RENDER_SETTINGS = 3 | 8192 | 16<<16`, `RENDER_DELAY` 1 s for FX that load samples), custom bounds from 0 to the project length + 2 s, 48 kHz stereo, `RENDER_FORMAT "evaw"` (REAPER's default WAV), no secondary format, not added to the project, into `<media folder>/renders/<guid>-<time>-<job>`; the file name comes from `RENDER_TARGETS`. The action 42230 (render with the most recent settings, auto-close) runs synchronously, then every setting and the track selection are put back.
+- **Proxy track** (local only): added at the end of the project, marked with `P_EXT:reacollab_proxy` (real track's GUID) and `P_EXT:reacollab_proxy_audio` (hash of the audio it plays), named "<track> [rendered]", one locked item with the rendered file. The engine, the track list, the track table and the lock-by-selection skip proxy tracks; chunk indices (sends) still count them. While a track has a proxy it is muted here; its **shared mute is the proxy's mute** (`ReaperProject::ReadAll` reports the proxy's mute in the track state, `Apply` puts the received mute on the proxy and keeps the real track muted). Unmuting the real track unmutes the proxy. A newer render that is still downloading keeps the old audio playing. Leaving the session removes the proxies and gives the real tracks their mute back.
+- **UI:** "Rendered audio" in the plugins window: per track "plays as audio rendered by X", "plays the last rendered audio; X renders the changes", "waiting for X to render it", "silent here: nobody online has its plug-ins", and on the renderer "you render it for Y". `ReaCollab_GetStatus` has `renders`.
+- **Deviation from the plan:** no `render.status` message: every client derives the status from the plan, the server states and the render objects.
+- Limitations: the proxy goes straight to the master, so FX on a parent folder and the track's own sends are not heard for the rendered track here; senders are followed one level deep; the whole project length is rendered for every change; REAPER's UI is blocked while a track renders (render progress window); old render files stay in `<media folder>/renders`.
+- Verify in REAPER:
+  - `RENDER_SETTINGS = 3` renders a stem of only the selected track, `&8192` makes it pre-fader (after FX, including receives), and a muted track still renders;
+  - action 42230 renders synchronously without a dialog, does not ask to overwrite, and `RENDER_TARGETS` names the file it writes;
+  - `RENDER_FORMAT "evaw"` and `RENDER_FORMAT2 ""` work and all settings are restored afterwards (also in the `.rpp`);
+  - an offline (missing) plugin's state survives `GetTrackStateChunk`/`SetTrackStateChunk` unchanged on the side without it;
+  - the proxy: items from `PCM_Source_CreateFromFile` play, `P_EXT` survives save/load, the local mute does not leak into the shared state, and solo on the real track soloes the proxy;
+  - how long rendering blocks the UI for a long project.
+
 ### 12.6 Version mismatch
 If both have the plugin but versions differ, show a warning on the affected tracks.
 
@@ -377,7 +407,7 @@ If both have the plugin but versions differ, show a warning on the affected trac
 | S→C | `error` | generic error with code |
 | C→S | `plugin.manifest` | own manifest |
 | C→S→C | `plugin.request` / `plugin.offer` / `plugin.decline` / `plugin.received` | transfer handshake (M7: `plugin.received` lets the server delete the package) |
-| S→C | `render.status` | a render is pending, done or stale (§12.5); renders themselves are objects of type `render` |
+| — | ~~`render.status`~~ | not used (M8): every client derives the render status itself; renders are objects of type `render` (§12.5) |
 
 Validation on the server for `op.submit`: author holds the lock for every object, and `before_hash` equals the server's current hash. Otherwise reject; the client resyncs that object from the server.
 

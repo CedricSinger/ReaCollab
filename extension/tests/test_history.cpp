@@ -162,3 +162,17 @@ TEST_CASE("history: pages, duplicates and the size limit") {
   m.Add(empty);
   CHECK(m.Size() == 1);
 }
+
+TEST_CASE("history: rendered audio is neither listed nor undoable") {
+  Log l;
+  l.Tx("me", 0, "Edit", {l.Op("edit", kA, 'a', 'b')});
+  l.Tx("me", 1, "Rendered audio", {l.Op("create", proto::ObjectRef{"render", "{A}"}, std::nullopt, 'r')});
+  CHECK(l.m.Rows().size() == 1);
+  CHECK(l.m.Steps().size() == 1);
+  CHECK(l.m.NextUndo("me") && l.m.NextUndo("me")->label == "Edit");
+  // A render does not end the redo stack either.
+  l.Tx("me", 2, "Undo", {l.Op("undo", kA, 'b', 'a', std::string("op1"))});
+  l.Tx("other", 3, "Rendered audio", {l.Op("edit", proto::ObjectRef{"render", "{A}"}, 'r', 's')});
+  l.Tx("me", 4, "Rendered audio", {l.Op("edit", proto::ObjectRef{"render", "{A}"}, 's', 't')});
+  CHECK(l.m.NextRedo("me") && l.m.NextRedo("me")->label == "Edit");
+}

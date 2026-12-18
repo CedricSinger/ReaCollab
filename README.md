@@ -43,12 +43,13 @@ The network test (`reacollab_net_test`) is skipped unless a server is running an
 
 9. **Plugins:** **ReaCollab: Show plugins** (or **Plugins** in the session window) lists the plug-ins the project uses that are not installed on your machine, and who has them. **Ask** sends that person a request; they see the plug-in's files, can add presets or data files, and choose **Send** or **Decline**. You then get **Install** / **Discard**. Installed plug-ins go to the per-user plug-in folders (changeable under **Folders and limits**, JSFX into REAPER's `Effects` folder); nothing that exists is replaced, and ReaCollab starts REAPER's scan for new plug-ins. Only plug-ins for your operating system and processor can be requested. Only pass on plug-ins whose license allows it (free and open-source ones): ReaCollab does not check licenses, and a plug-in is a program that runs with your rights. You are asked to confirm this once.
 10. **Plugin files:** samplers and convolution reverbs load files by path. In the plugins window, under **Plugin files**, select the track, open the FX and **Share** the file (**Find files** lists the paths in the plug-in's state; **Add a file…** picks any file). The file is sent with the track; the others get it in their **plugin data folder** (default `plugin-data` in the media folder) and their plug-in is pointed there, also on another operating system. This works for ReaSamplOmatic5000 and for VST, VST3 and CLAP plug-ins that store the path as text (or as JUCE XML); if a plug-in does not accept the new path, a notice says so.
+11. **Rendered audio:** for a track whose plug-ins you do not have (for example a licensed instrument), someone who has them renders the track in the background and you hear that audio on a local track "<name> [rendered]" at the end of your project; the real track is muted for you. You keep editing the real track as usual (MIDI notes, items, fader, mute): the plug-in's settings stay intact, and a few seconds after a change the renderer's machine renders it again and you get the new audio. The plugins window shows the state under **Rendered audio**. Rendering waits until the renderer stops playback and briefly shows REAPER's render window on their machine.
 
 Server, session, name and media folder are remembered; the password is not.
 
 Current limitations:
 - File paths inside plugins are only transferred for registered files (see 10); the media of subprojects is not transferred.
-- Plug-ins whose files are needed are not transferred automatically, and plug-ins you do not have play nothing (remote rendering is planned).
+- Plug-ins are not transferred automatically. A track with plug-ins you do not have plays as rendered audio only while someone who has them is online; FX on its parent folder and its sends are not heard on the rendered track.
 - The project's base time signature (Project Settings) is not synced; tempo/time signature markers are.
 
 ### Script API

@@ -159,6 +159,17 @@ class SyncEngine : public SessionListener {
   std::optional<std::string> NextUndoLabel() const;
   std::optional<std::string> NextRedoLabel() const;
 
+  // Objects as the server has them (remote rendering reads tracks, tempo and renders).
+  struct ServerObject {
+    proto::ObjectRef ref;
+    std::string hash;
+    std::string state;
+  };
+  std::vector<ServerObject> ServerObjects() const;
+  // The local object is as last applied or sent (no local edit since), and no change of it
+  // is on its way in either direction.
+  bool Clean(const proto::ObjectRef& o) const;
+
   // SessionListener
   void OnSessionStarted() override;
   void OnConnectionLost() override;
@@ -265,6 +276,7 @@ class SyncEngine : public SessionListener {
   int64_t seq_ = -1;  // every seq up to here is applied; -1 = nothing yet
   std::set<int64_t> ownSeqs_;  // our acked seqs above seq_ (others' may still be on their way)
   std::map<std::string, ObjInfo> objs_;
+  std::map<std::string, std::string> lastLocal_;  // object key -> hash of the last read local state
 
   std::string syncRequestId_;
   bool syncAnswered_ = false;
@@ -283,6 +295,7 @@ class SyncEngine : public SessionListener {
   double lastScan_ = -1e9;
   double holdUntil_ = 0;  // back off after failures
   int lastCount_ = -1;
+  bool unreadEdits_ = false;  // the change count moved since the last Detect
 
   MediaTransfer* media_ = nullptr;
   std::function<void(const std::map<std::string, LocalObject>&)> statesObserver_;

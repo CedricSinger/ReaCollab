@@ -89,6 +89,7 @@ void SessionWindow::DrawPlugins() {
     ImGui::TextWrapped(ctx_, "Connect to a session to see which plug-ins are missing and to exchange them.");
   } else {
     DrawMissingPlugins();
+    DrawRenders();
     DrawTransfers();
   }
   DrawPluginFiles();
@@ -149,6 +150,53 @@ void SessionWindow::DrawMissingPlugins() {
     }
     ImGui::TextDisabled(ctx_, "Different versions may sound different or not load each other's settings.");
   }
+}
+
+// Remote rendering (§12.5): tracks this machine plays as audio rendered by someone else, and
+// tracks it renders for others.
+void SessionWindow::DrawRenders() {
+  auto& client = app_.Client();
+  const auto& plan = app_.Renders().LastPlan();
+  if (plan.tracks.empty()) return;
+  ImGui::SeparatorText(ctx_, "Rendered audio");
+  const std::string me = client.UserId();
+  for (const auto& t : plan.tracks) {
+    const std::string name = app_.TrackName(t.guid);
+    const bool rendering = app_.Renders().Rendering() == t.guid;
+    if (t.MissingHere()) {
+      std::string text;
+      int color = 0;
+      switch (t.status) {
+        case render::Status::Current:
+          text = "plays as audio rendered by " + client.UserName(t.render ? t.render->renderer : t.renderer);
+          break;
+        case render::Status::Updating:
+          text = "plays the last rendered audio; " + client.UserName(t.renderer) + " renders the changes";
+          color = kYellow;
+          break;
+        case render::Status::Waiting:
+          text = "waiting for " + client.UserName(t.renderer) + " to render it";
+          color = kYellow;
+          break;
+        case render::Status::NoRenderer:
+          text = t.render ? "plays old rendered audio: nobody online can render the changes"
+                          : "silent here: nobody online has its plug-ins";
+          color = kRed;
+          break;
+      }
+      ImGui::BulletText(ctx_, name.c_str());
+      ImGui::SameLine(ctx_);
+      if (color) ImGui::TextColored(ctx_, color, text.c_str());
+      else ImGui::TextDisabled(ctx_, text.c_str());
+    } else if (t.renderer == me) {
+      std::string needers;
+      for (size_t i = 0; i < t.needers.size(); ++i) needers += (i ? ", " : "") + client.UserName(t.needers[i]);
+      ImGui::BulletText(ctx_, name.c_str());
+      ImGui::SameLine(ctx_);
+      ImGui::TextDisabled(ctx_, ((rendering ? "rendering for " : "you render it for ") + needers).c_str());
+    }
+  }
+  ImGui::TextDisabled(ctx_, "Edit these tracks as usual; mute and fader apply to the rendered audio here.");
 }
 
 void SessionWindow::DrawTransfers() {

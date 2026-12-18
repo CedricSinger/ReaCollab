@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### M8 – Remote rendering
+- New object type `render` (ID: track GUID): rendered audio of a track for participants who miss one of its plug-ins. Its state names the input hash, length, rate, renderer and the audio file as a media reference, so the audio travels through the media pipeline. Render objects live in memory, are written only by the renderer, are sent as transactions of their own ("Rendered audio") and are neither listed in the history nor undoable.
+- Every client plans the same way from the server states and manifests: who needs a render (online users missing an FX), who renders it (the track's last editor if they have every FX, else the capable online user with the smallest id), whether a render is current (input hash over the track without fader and mute, the tempo map and the tracks sending into it).
+- The renderer renders a pre-fader stem of the track with REAPER's renderer when not playing, after the track has been quiet for 3 s and only once its own copy is in sync; render settings and the track selection are restored afterwards.
+- Participants without the plug-in hear the render on a local proxy track ("<name> [rendered]", never shared); the real track stays editable and is muted locally; the proxy follows its fader, pan, solo and the shared mute. Leaving the session removes the proxies.
+- Plugins window: **Rendered audio** with the state per track; `ReaCollab_GetStatus` reports `renders`. The planned `render.status` message is not needed.
+- Server: accepts and deletes `render` objects.
+- Tests: render objects, planning, input hash, mute handling, the render loop with a fake host (`reacollab_tests`); engine and history handling of render transactions; the network test lets a client without an instrument edit MIDI and receive the new render from the client that has it, with the plug-in state intact.
+- Not yet verified in REAPER itself (see the list in ARCHITECTURE.md §12.5).
+
 ### M7 – Plugins
 - Plugin manifests: each client lists the plug-ins REAPER has installed (`EnumInstalledFX`, with versions read from bundles where possible) and sends them on connect and after a rescan (`plugin.manifest`; the server keeps them in memory and includes them in `welcome`).
 - **ReaCollab: Show plugins** window: plug-ins the project uses that are missing here, who has them (online, compatible), version differences; requests and offers.

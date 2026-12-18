@@ -116,12 +116,16 @@ App::App()
       project_(media_),
       engine_(client_, project_, blobs_, MonotonicSeconds),
       pluginHost_(media_, [this](const std::string& t) { Tell(t); }),
-      plugins_(client_, pluginHost_, MonotonicSeconds) {
+      plugins_(client_, pluginHost_, MonotonicSeconds),
+      renderContext_(client_, engine_, plugins_),
+      renderHost_(project_, media_, [this](const std::string& t) { Tell(t); }),
+      renders_(renderContext_, renderHost_, MonotonicSeconds) {
   client_.SetListener(&engine_);
   client_.AddListener(&plugins_);
   engine_.SetMedia(&media_);
   engine_.SetStatesObserver([this](const std::map<std::string, LocalObject>& s) { plugins_.SetProjectStates(s); });
   pluginHost_.SetSync(&plugins_);
+  renderHost_.SetSync(&renders_);
 }
 
 void App::Tell(const std::string& text) { client_.AddNotice(Notice{MonotonicSeconds(), {}, {}, text}); }
@@ -217,6 +221,9 @@ void App::Tick() {
   media_.SetHashingAllowed((play & 4) == 0);  // recorded files are still being written
   client_.Tick();
   engine_.Tick();
+  renders_.SetTransport((play & 1) != 0, (play & 4) != 0);
+  renders_.SetUserId(client_.UserId());
+  renders_.Tick();
   window_->Frame();
 }
 
@@ -302,7 +309,10 @@ std::string App::Connect(const Settings& s) {
   return "";
 }
 
-void App::Disconnect() { client_.Disconnect(); }
+void App::Disconnect() {
+  client_.Disconnect();
+  renderHost_.RemoveProxies();  // the real tracks play again (without their missing plug-ins)
+}
 
 void App::SetDeferMode(SyncEngine::DeferMode m) {
   settings_.deferMode = m;
@@ -498,6 +508,20 @@ std::string App::StatusJson() const {
                          {"message", t.message}});
   plugins["transfers"] = transfers;
   j["plugins"] = plugins;
+  json renders = json::array();
+  for (const auto& t : renders_.LastPlan().tracks) {
+    json missing = json::array();
+    for (const auto& f : t.missingHere) missing.push_back(f.Display());
+    json needers = json::array();
+    for (const auto& n : t.needers) needers.push_back(n);
+    renders.push_back({{"track", t.guid},
+                       {"status", render::ToString(t.status)},
+                       {"renderer", t.renderer},
+                       {"needers", needers},
+                       {"missing_here", missing},
+                       {"rendering", renders_.Rendering() == t.guid}});
+  }
+  j["renders"] = renders;
   return j.dump(-1, ' ', false, json::error_handler_t::replace);
 }
 

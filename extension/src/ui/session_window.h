@@ -40,6 +40,7 @@ class SessionWindow {
   void DrawPlugins();
   void DrawMissingPlugins();
   void DrawTransfers();
+  void DrawRenders();
   void DrawPluginFiles();
   void DrawPluginSettings();
   void LoadPluginSettings();

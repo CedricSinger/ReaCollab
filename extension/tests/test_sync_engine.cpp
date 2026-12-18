@@ -5,6 +5,7 @@
 #include "core/sha256.h"
 #include "core/sync_engine.h"
 #include "fake_project.h"
+#include "core/render.h"
 #include "test.h"
 
 using reacollab::Sha256Hex;
@@ -1118,4 +1119,44 @@ TEST_CASE("restore: refused while someone else holds a changed object") {
   }
   CHECK(f.Told("Restoring the project did not go through: Other is editing track:" + kB));
   CHECK(f.t.Take("op.submit").empty());
+}
+
+TEST_CASE("render: rendered audio goes in a transaction of its own, after user edits") {
+  Fixture f;
+  f.PublishedHost();
+  const std::string rs = reacollab::render::Format({std::string(64, '9'), {std::string(64, 'd'), "A.wav"}, 3, 48000, "me"});
+  f.project.undoLabel = "Edit MIDI";
+  f.project.Edit(kA, "TRACK A v2\n");
+  f.project.renders[kA] = rs;
+  f.Tick(0.05);
+  f.Tick();
+  auto sub = f.AckSubmit(7);
+  CHECK(sub["ops"].size() == 1 && f.OpFor(sub, "track", kA)["kind"] == "edit");
+  CHECK(sub["label"] == "Edit MIDI");
+  f.Tick();
+  CHECK(f.GrantLocks() == 1);  // the render object: an implicit lock, like other globals
+  f.Tick();
+  sub = f.AckSubmit(8);
+  CHECK(sub["label"] == "Rendered audio");
+  auto op = f.OpFor(sub, "render", kA);
+  CHECK(op["kind"] == "create" && op["after_state"] == rs);
+  CHECK(op["media_refs"].size() == 1 && op["media_refs"][0] == std::string(64, 'd'));
+  f.Tick();
+  // Not undoable, not a history row.
+  CHECK(f.engine.NextUndoLabel() == std::optional<std::string>("Edit MIDI"));
+  for (const auto& row : f.engine.History().Rows()) CHECK(row.label != "Rendered audio");
+  // Server objects and cleanliness for the planner.
+  bool sawRender = false;
+  for (const auto& o : f.engine.ServerObjects())
+    if (o.ref.type == "render") sawRender = o.state == rs;
+  CHECK(sawRender);
+  CHECK(f.engine.Clean(reacollab::proto::ObjectRef::Track(kA)));
+  f.project.Edit(kA, "TRACK A v3\n");
+  f.Tick(0.05);
+  CHECK(!f.engine.Clean(reacollab::proto::ObjectRef::Track(kA)));  // changed here, not sent yet
+  f.Tick();  // submitted, not acknowledged yet
+  CHECK(!f.engine.Clean(reacollab::proto::ObjectRef::Track(kA)));
+  f.AckSubmit(9);
+  f.Tick();
+  CHECK(f.engine.Clean(reacollab::proto::ObjectRef::Track(kA)));
 }
